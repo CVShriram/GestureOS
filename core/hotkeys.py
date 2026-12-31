@@ -27,6 +27,7 @@ VK_M = 0x4D
 VK_P = 0x50
 VK_X = 0x58
 VK_Q = 0x51
+VK_K = 0x4B
 
 # Hotkey IDs
 HK_TOGGLE_CAMERA = 1
@@ -34,6 +35,7 @@ HK_TOGGLE_MIC = 2
 HK_PAUSE = 3
 HK_EMERGENCY_STOP = 4
 HK_QUIT = 5
+HK_TOGGLE_KEYBOARD = 6
 
 
 class _MSG(ctypes.Structure):
@@ -56,6 +58,7 @@ class GlobalHotkeys(QThread):
     pause_controls = Signal()
     emergency_stop = Signal()
     quit_app = Signal()
+    toggle_keyboard = Signal()
     registered_changed = Signal(bool)
 
     def __init__(self, parent=None) -> None:
@@ -75,6 +78,7 @@ class GlobalHotkeys(QThread):
             (HK_PAUSE, VK_P),
             (HK_EMERGENCY_STOP, VK_X),
             (HK_QUIT, VK_Q),
+            (HK_TOGGLE_KEYBOARD, VK_K),
         ]
         registered_ids = []
         modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
@@ -104,6 +108,8 @@ class GlobalHotkeys(QThread):
                             self.emergency_stop.emit()
                         elif hk_id == HK_QUIT:
                             self.quit_app.emit()
+                        elif hk_id == HK_TOGGLE_KEYBOARD:
+                            self.toggle_keyboard.emit()
                     else:
                         # Let Windows translate/dispatch non-hotkey messages for this thread.
                         user32.TranslateMessage(ctypes.byref(msg))

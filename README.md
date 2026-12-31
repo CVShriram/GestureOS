@@ -9,32 +9,53 @@ GestureOS is a local Windows desktop app that lets you control your laptop with 
 - **Standby mode on startup** (camera off)
 - **Triple finger-snap activation** (3 snaps within ~2 seconds) to turn the camera on
 - **Manual/keyboard fallbacks** (works even if mic is unavailable)
-- **Real-time hand tracking** with 21 landmarks + skeleton overlay
-- **Gesture recognition** (geometric rules, confidence/stability checks, cooldowns)
-- **Gesture-to-action control** for common desktop tasks
+- **Real-time two-hand tracking** with up to 2 hands (21 landmarks each) + skeleton overlay
+- **Strict gesture recognition** (geometric rules that separate thumbs up from closed fist/open palm, stability checks, cooldowns)
+- **Customizable app launching per gesture**: open Chrome, OpenCode, Spotify, Edge, Firefox, Safari (on macOS), or **any `.exe` via Browse** — configurable in the dashboard and saved to `config/gestures.json`
+- **On-screen touchless QWERTY keyboard** with **two-hand pinch typing** (each hand has its own colored cursor and independent pinch latch; never steals focus from the app you're typing into)
 - **Small top-right preview window** showing your camera feed + detected gesture/action in real time
-- **Polished PySide6 dashboard** (dark/cyan theme) with live status, FPS, and activity log
-- **Configurable gesture mappings** via `config/gestures.json` (safe predefined actions only)
-- **Emergency controls**: pause/resume, emergency stop, and exit shortcuts
+- **Polished PySide6 dashboard** (dark/cyan theme) with live status, FPS, live gesture reference, and activity log
+- **Configurable gesture mappings** via `config/gestures.json` (predefined action types only; app targets validated and launched without a shell)
+- **Global emergency controls**: pause/resume, emergency stop, and exit shortcuts
 
 ## Gesture Mapping (Default)
 
-| Gesture | Action |
-|---|---|
-| Thumbs up | Open Google Chrome |
-| Thumbs down | Mute/unmute system audio |
-| Closed fist | Minimize all windows |
-| Open palm | Pause/resume gesture controls |
-| Peace sign | Play/pause media |
-| Index finger pointing | Move mouse cursor |
-| Thumb and index pinch | Left mouse click |
-| Two-finger movement (index+middle together) | Scroll |
-| Three fingers | Switch applications |
+| Gesture | Default Action | Customizable? |
+|---|---|---|
+| Thumbs up | Open Chrome (via `open_app` target `chrome`) | Yes — any action or any app |
+| Thumbs down | Mute/unmute system audio | Yes — any action or any app |
+| Closed fist | Minimize all windows | Yes |
+| Open palm | Open/close on-screen keyboard | Yes |
+| Peace sign | Open Spotify | Yes — any action or any app |
+| Index finger pointing | Move mouse cursor | Yes |
+| Thumb and index pinch | **Left mouse click** (when keyboard is closed) / **Type hovered key** (when keyboard is open) | Yes (desktop action) |
+| Two-finger movement (index+middle together) | Scroll up/down | Yes |
+| Three fingers | Switch applications (Alt+Tab) | Yes |
+
+### How the On-Screen Keyboard Works
+1. Show **open palm** (or press `Ctrl+Shift+K` / click **Show Keyboard**) to open the keyboard docked at the bottom of your screen.
+2. Once open, **normal gestures pause** and both hands enter **typing mode**:
+   - Move your **index fingertip** to aim. **Hand 1** has a **cyan dot** and **Hand 2** has a **pink dot** directly on the on-screen keyboard.
+   - **Pinch (touch thumb tip to index tip)** while pointing at a key to press it.
+   - **Both hands work simultaneously** and independently — each hand has its own pinch latch (one key press per pinch; release pinch to type the next letter).
+   - Types into whichever application is focused (Notepad, Chrome, VS Code, etc.) because the keyboard never steals window focus.
+   - `Shift` capitalizes the next letter, `Caps` toggles caps lock, `Backspace` deletes, `Enter` presses Enter, `Clear` clears only the keyboard's preview bar.
+3. To close the keyboard: **pinch the `Hide` key**, show **open palm again** (after relaxing your hand), press `Ctrl+Shift+K`, or click the window's close button.
+4. When the keyboard is **closed**, **pinch is a normal left mouse click** again.
+
+### Customizing Which App a Gesture Opens
+Works on any new laptop after cloning your repo:
+1. In the dashboard's **Settings (Gesture Mapping & Apps)** panel, set a gesture (e.g. `Thumbs up`, `Thumbs down`, or `Peace sign`) to **`Open custom app`**.
+2. In the box that appears next to it, either:
+   - Pick/type a preset name: `chrome`, `opencode`, `spotify`, `edge`, `firefox`, `safari` (macOS), `notepad`, `calculator`, `vscode`, `explorer`, `paint`, `taskmgr` — or type an `https://` URL.
+   - Or click **`Browse`** and select any program's `.exe` (or `.lnk` shortcut) file on that laptop.
+3. It saves automatically to `config/gestures.json` and applies immediately.
+> **Note on macOS/Safari:** GestureOS's hotkeys and audio mute are designed for Windows 10/11. Safari is only available on macOS, not Windows — on Windows choose `chrome`, `edge`, or `firefox` (or browse to any browser's `.exe`).
 
 ## Technology Stack
 
 - **Python** (recommended: 3.10 or 3.11 on Windows)
-- **OpenCV** (`opencv-python`) for camera capture/display
+- **OpenCV** (`opencv-contrib-python` 4.10.x) for camera capture/display
 - **MediaPipe** for 21-point hand landmark detection
 - **NumPy** for audio/geometry math
 - **PyAutoGUI** for mouse/keyboard desktop control
@@ -63,20 +84,29 @@ GestureOS/
 ├── core/
 │   ├── __init__.py
 │   ├── action_manager.py
+│   ├── app_launcher.py
 │   ├── audio_detector.py
 │   ├── camera.py
 │   ├── config_manager.py
 │   ├── gesture_recognizer.py
-│   └── hand_tracker.py
+│   ├── hand_tracker.py
+│   └── hotkeys.py
 ├── ui/
 │   ├── __init__.py
-│   └── dashboard.py
+│   ├── dashboard.py
+│   └── keyboard.py
 ├── tests/
 │   ├── __init__.py
 │   ├── test_action_manager.py
+│   ├── test_app_launcher.py
 │   ├── test_audio.py
+│   ├── test_camera.py
 │   ├── test_config.py
-│   └── test_gestures.py
+│   ├── test_cooldowns.py
+│   ├── test_gestures.py
+│   ├── test_hotkeys.py
+│   ├── test_keyboard.py
+│   └── test_ui_smoke.py
 └── assets/
 ```
 
@@ -127,49 +157,60 @@ When activated, you’ll see:
 - The webcam is released when deactivated
 
 ### Pause/resume gesture control
-- Show an **open palm** (toggle), or
 - Click **Pause/Resume Controls**, or
-- Press `Ctrl + Shift + P` (immediate pause)
+- Press `Ctrl + Shift + P` (immediate pause), or
+- Map any gesture to **Pause/resume gesture controls** in Settings.
 
-### Emergency controls
-- `Ctrl + Shift + X` = Emergency stop (stops camera + mic and pauses controls)
-- `Ctrl + Shift + Q` = Quit app
-- PyAutoGUI fail-safe is enabled: moving the mouse to the top-left corner can trigger a fail-safe (app will pause controls)
+### Keyboard shortcuts (global on Windows)
+- `Ctrl + Shift + E` — Toggle camera
+- `Ctrl + Shift + K` — Toggle on-screen keyboard
+- `Ctrl + Shift + M` — Toggle microphone listening
+- `Ctrl + Shift + P` — Force pause gesture controls
+- `Ctrl + Shift + X` — Emergency stop (pauses controls, stops camera and mic)
+- `Ctrl + Shift + Q` — Quit app
+- PyAutoGUI fail-safe is enabled: moving the mouse to the top-left corner triggers a fail-safe (app pauses controls)
 
 ## How to Test Each Gesture (Manual)
 
 For best results: good lighting, keep your hand 0.5–1.5m from the camera, hold each gesture steady for ~0.5 seconds.
 
-1. **Thumbs up** -> Should open Google Chrome (or default browser if Chrome not found)
-2. **Thumbs down** -> Should mute/unmute system audio
-3. **Closed fist** -> Should minimize all windows (Win+D)
-4. **Open palm** -> Should pause/resume gesture controls
-5. **Peace sign** -> Should play/pause media
-6. **Index finger pointing** -> Cursor should follow your index fingertip
-7. **Thumb + index pinch** -> Should trigger a left click (cooldown prevents spam)
-8. **Two fingers together moving up/down** -> Should scroll
-9. **Three fingers (index+middle+ring)** -> Should switch apps (Alt+Tab)
+1. **Thumbs up** -> Thumb pointing straight up above knuckles, 4 fingers curled -> Opens configured app (default Chrome)
+2. **Thumbs down** -> Thumb pointing straight down below knuckles, 4 fingers curled -> Mute/unmute (customizable to open an app too)
+3. **Closed fist** -> All 4 fingers curled, thumb tucked/sideways -> Minimize all windows (Win+D)
+4. **Open palm** -> All 5 fingers open -> Opens on-screen keyboard
+5. **Peace sign** -> Index + middle in V shape -> Opens Spotify (customizable)
+6. **Index finger pointing** -> Cursor follows your index fingertip
+7. **Thumb + index pinch** (keyboard closed) -> Left mouse click (cooldown + release latch prevents spam)
+8. **Two fingers together moving up/down** -> Scroll
+9. **Three fingers (index+middle+ring)** -> Switch apps (Alt+Tab)
 
 ### Notes on gesture conflict prevention
-- Pinch is prioritized over pointing
-- Two-finger scroll requires fingers close together; peace requires a V shape
-- Gestures must remain stable for several frames before triggering
-- Cooldowns prevent repeated actions (mouse move/scroll are continuous but smoothed)
+- **Thumbs up vs fist vs open palm:** Thumbs up requires all 4 main fingers folded *and* the thumb tip clearly above the index knuckle line and pointing vertically. A fist with the thumb wrapped across the fingers stays `fist`, and an open palm stays `open_palm`. The thumb curl check uses rotation-invariant projection onto the wrist-to-knuckle axis.
+- Pinch is prioritized over pointing, with hysteresis (`0.34` to engage, `0.45` to release) so holding a pinch never types a letter twice.
+- Two-finger scroll requires fingers close together; peace requires a V shape.
+- Gestures must remain stable for several frames before triggering.
 
 ## Configuration (Safe by Design)
 
-Edit `config/gestures.json` to change mappings. Example:
+Edit `config/gestures.json` or use the dashboard Settings panel. Example:
 
 ```json
 {
   "mappings": {
-    "thumbs_up": "open_chrome",
-    "thumbs_down": "toggle_mute"
+    "thumbs_up": "open_app",
+    "thumbs_down": "open_app",
+    "peace": "open_app",
+    "open_palm": "toggle_keyboard"
+  },
+  "action_args": {
+    "thumbs_up": { "app": "chrome" },
+    "thumbs_down": { "app": "opencode" },
+    "peace": { "app": "spotify" }
   }
 }
 ```
 
-Only predefined actions are allowed (no arbitrary shell commands). Unknown/invalid actions are automatically reset to safe defaults.
+Only action types in `SUPPORTED_ACTIONS` are allowed. App targets are validated (shell metacharacters like `& | ; < >` are rejected) and launched via `os.startfile` / `subprocess.Popen` with **no shell**. Unknown/invalid actions are reset to safe defaults, and legacy v1 configs migrate automatically on first load.
 
 ## Troubleshooting
 
@@ -198,12 +239,15 @@ Only predefined actions are allowed (no arbitrary shell commands). Unknown/inval
 ## Architecture Overview
 
 - `core/camera.py` – webcam start/stop/read (releases camera on stop)
-- `core/hand_tracker.py` – MediaPipe Hands wrapper (21 landmarks)
-- `core/gesture_recognizer.py` – rule-based gesture classifier + confidence
-- `core/action_manager.py` – safe, predefined desktop actions (no shell from config)
+- `core/hand_tracker.py` – MediaPipe Hands wrapper (up to 2 hands, 21 landmarks each)
+- `core/gesture_recognizer.py` – rule-based gesture classifier + confidence (strict thumbs up/down/fist separation)
+- `core/action_manager.py` – predefined desktop actions + typing + custom app open dispatch
+- `core/app_launcher.py` – safe app resolution (presets, PATH, Windows Registry App Paths, Start Menu `.lnk`, explicit `.exe` paths, http/https URLs) without a shell
 - `core/audio_detector.py` – snap detection (3 snaps in a time window) with noise calibration
-- `core/config_manager.py` – JSON config loading/validation/mapping updates
-- `ui/dashboard.py` – PySide6 GUI, worker thread, preview window, shortcuts, logs
+- `core/config_manager.py` – JSON config loading/validation/migration/mapping & app-target updates
+- `core/hotkeys.py` – global Windows hotkeys via Win32 `RegisterHotKey`
+- `ui/dashboard.py` – PySide6 GUI, two-hand worker thread, preview window, shortcut & mapping UI, logs
+- `ui/keyboard.py` – always-on-top non-activating on-screen keyboard with two-hand cursor dots and hit-testing
 - `main.py` – app entry point
 
 ## Privacy
@@ -233,7 +277,10 @@ These require real hardware and were **not** automatically verified by this codi
 - [ ] Webcam activates on triple snap
 - [ ] Landmarks track your real hand accurately
 - [ ] Cursor movement feels usable
-- [ ] Pinch click works without spam
+- [ ] Thumbs up opens your chosen app (and is not confused with fist/open palm)
+- [ ] Thumbs down and peace open your configured apps
+- [ ] Pinch click works without spam when keyboard is closed
+- [ ] Open palm opens the on-screen keyboard and **both hands** can pinch different keys at the same time
 - [ ] Mute toggle works on your Windows audio device
 - [ ] Microphone permissions/snap detection work on your laptop
 

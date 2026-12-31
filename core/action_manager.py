@@ -47,7 +47,10 @@ class ActionManager:
             return ActionResult(True, "Controls paused", performed=False)
 
         handlers = {
+            "open_app": self._open_app,
             "open_chrome": self._open_chrome,
+            "open_opencode": self._open_opencode,
+            "open_spotify": self._open_spotify,
             "toggle_mute": self._toggle_mute,
             "minimize_all": self._minimize_all,
             "pause_controls": self._toggle_pause,
@@ -56,6 +59,7 @@ class ActionManager:
             "mouse_click": self._mouse_click,
             "scroll": self._scroll,
             "switch_app": self._switch_app,
+            "type_key": self._type_key,
         }
 
         handler = handlers.get(action)
@@ -76,24 +80,46 @@ class ActionManager:
 
     # ---- Actions ----
 
-    def _open_chrome(self, **_: object) -> ActionResult:
-        local_appdata = os.environ.get("LOCALAPPDATA", "")
-        candidates = [
-            shutil.which("chrome"),
-            shutil.which("google-chrome"),
-            shutil.which("chrome.exe"),
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            str(Path(local_appdata) / "Google" / "Chrome" / "Application" / "chrome.exe") if local_appdata else None,
-        ]
-        for path in candidates:
-            if path and Path(path).exists():
-                subprocess.Popen([path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return ActionResult(True, "Opened Google Chrome", True)
+    def _open_app(self, app: str = "", **_: object) -> ActionResult:
+        from .app_launcher import launch_app
 
-        # Fallback: open default browser to Google. This still satisfies "open browser" usefully.
+        if not app:
+            return ActionResult(False, "No app chosen. Pick an app in Settings (or click Browse...).", False)
+        return launch_app(str(app))
+
+    def _open_chrome(self, **_: object) -> ActionResult:
+        result = self._open_app(app="chrome")
+        if result.ok and result.performed:
+            return result
+        # Fallback: open default browser if Chrome is not installed.
         webbrowser.open("https://www.google.com")
         return ActionResult(True, "Chrome not found; opened default browser", True)
+
+    def _open_opencode(self, **_: object) -> ActionResult:
+        return self._open_app(app="opencode")
+
+    def _open_spotify(self, **_: object) -> ActionResult:
+        return self._open_app(app="spotify")
+
+    def _type_key(self, key: str = "", **_: object) -> ActionResult:
+        """Type a single character or special key into the currently focused app."""
+        if pyautogui is None:
+            return ActionResult(False, "PyAutoGUI unavailable for typing", False)
+        key = str(key)
+        special = {
+            "BACKSPACE": "backspace",
+            "ENTER": "enter",
+            "SPACE": "space",
+            "TAB": "tab",
+            "ESC": "esc",
+        }
+        if key.upper() in special:
+            pyautogui.press(special[key.upper()])
+            return ActionResult(True, f"Key: {key.upper()}", True)
+        if len(key) == 1:
+            pyautogui.write(key)
+            return ActionResult(True, f"Typed '{key}'", True)
+        return ActionResult(False, f"Unsupported key: {key}", False)
 
     def _toggle_mute(self, **_: object) -> ActionResult:
         # Prefer Windows Core Audio via pycaw.

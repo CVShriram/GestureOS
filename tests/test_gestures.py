@@ -159,3 +159,62 @@ def test_pinch_priority_over_index_point():
     hand = make_hand({"thumb": False, "index": True, "middle": False, "ring": False, "pinky": False}, pinch=True)
     res = r.recognize(hand)
     assert res.name == "pinch"
+
+
+def test_thumbs_up_not_confused_with_fist_thumb_across_fingers():
+    """Real closed fist: thumb rests horizontally across curled index/middle."""
+    import math
+
+    r = GestureRecognizer()
+    hand = make_hand({"thumb": False, "index": False, "middle": False, "ring": False, "pinky": False})
+    # Thumb wrapped sideways over curled fingers, tip BELOW index knuckle (y=0.60)
+    hand.landmarks[2] = (0.37, 0.67, 0.0)
+    hand.landmarks[3] = (0.41, 0.65, 0.0)
+    hand.landmarks[4] = (0.47, 0.635, 0.0)
+    res = r.recognize(hand)
+    assert res.name == "fist", f"Expected fist, got {res.name}"
+
+
+def test_thumb_sideways_or_half_up_is_fist_not_thumbs_up():
+    r = GestureRecognizer()
+    hand = make_hand({"thumb": True, "index": False, "middle": False, "ring": False, "pinky": False})
+    # Thumb sticking out to the side at knuckle level (L-shape sideways thumb, not thumbs up)
+    hand.landmarks[2] = (0.36, 0.64, 0.0)
+    hand.landmarks[3] = (0.31, 0.62, 0.0)
+    hand.landmarks[4] = (0.26, 0.60, 0.0)
+    res = r.recognize(hand)
+    assert res.name == "fist"
+
+
+def test_open_palm_never_classified_as_thumbs_up():
+    r = GestureRecognizer()
+    # Open palm with thumb stretched high/outward: all 4 fingers extended.
+    hand = make_hand({"thumb": True, "index": True, "middle": True, "ring": True, "pinky": True})
+    hand.landmarks[4] = (0.22, 0.42, 0.0)
+    hand.landmarks[3] = (0.29, 0.50, 0.0)
+    res = r.recognize(hand)
+    assert res.name == "open_palm"
+
+
+def test_thumbs_up_rotated_hand_still_detected():
+    import math
+
+    r = GestureRecognizer()
+    hand = make_hand({"thumb": False, "index": False, "middle": False, "ring": False, "pinky": False})
+    hand.landmarks[2] = (0.43, 0.64, 0.0)
+    hand.landmarks[3] = (0.43, 0.53, 0.0)
+    hand.landmarks[4] = (0.43, 0.41, 0.0)
+
+    # Rotate all landmarks by 22 degrees around the wrist.
+    angle = math.radians(22)
+    wx, wy = hand.landmarks[0][:2]
+    rotated = []
+    for x, y, z in hand.landmarks:
+        dx, dy = x - wx, y - wy
+        rx = wx + dx * math.cos(angle) - dy * math.sin(angle)
+        ry = wy + dx * math.sin(angle) + dy * math.cos(angle)
+        rotated.append((rx, ry, z))
+    hand.landmarks = rotated
+    hand.pixels = [(int(x * 640), int(y * 480)) for (x, y, _) in rotated]
+    res = r.recognize(hand)
+    assert res.name == "thumbs_up", f"Expected thumbs_up after rotation, got {res.name}"

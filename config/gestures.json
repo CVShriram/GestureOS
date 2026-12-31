@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "settings": {
     "gesture_stability_frames": 6,
     "action_cooldown_seconds": 1.2,
@@ -13,14 +13,43 @@
     "snap_max_interval": 0.7
   },
   "mappings": {
-    "thumbs_up": "open_chrome",
+    "thumbs_up": "open_app",
     "thumbs_down": "toggle_mute",
     "fist": "minimize_all",
-    "open_palm": "pause_controls",
-    "peace": "media_play_pause",
+    "open_palm": "toggle_keyboard",
+    "peace": "open_app",
     "index_point": "mouse_move",
     "pinch": "mouse_click",
     "two_finger_move": "scroll",
     "three_fingers": "switch_app"
+  },
+  "action_args": {
+    "thumbs_up": {
+      "app": "chrome"
+    },
+    "thumbs_down": {
+      "app": "chrome"
+    },
+    "peace": {
+      "app": "spotify"
+    },
+    "fist": {
+      "app": "chrome"
+    },
+    "open_palm": {
+      "app": "chrome"
+    },
+    "index_point": {
+      "app": "chrome"
+    },
+    "pinch": {
+      "app": "chrome"
+    },
+    "two_finger_move": {
+      "app": "chrome"
+    },
+    "three_fingers": {
+      "app": "chrome"
+    }
   }
 }

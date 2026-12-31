@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -39,12 +40,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.action_manager import ActionManager
+from core.app_launcher import APP_PRESETS
 from core.audio_detector import SnapDetector
 from core.camera import Camera
 from core.config_manager import SUPPORTED_ACTIONS, SUPPORTED_GESTURES, ConfigManager
-from core.gesture_recognizer import GestureRecognizer
+from core.gesture_recognizer import GestureRecognizer, pinch_distance
 from core.hand_tracker import HandTracker
 from core.hotkeys import GlobalHotkeys
+from ui.keyboard import OnScreenKeyboard
 
 
 def _cv_to_qpixmap(frame_bgr: np.ndarray) -> QPixmap:
@@ -65,18 +68,32 @@ class GestureWorker(QObject):
     frame_ready = Signal(object)  # BGR numpy frame
     status_ready = Signal(dict)
     log_ready = Signal(str)
+    keyboard_toggle_requested = Signal()
+    keyboard_key_pinch = Signal(int, float, float)  # (hand_slot, keyboard_nx, keyboard_ny)
+
+    PINCH_ENTER = 0.34   # normalized thumb-index distance to start a pinch
+    PINCH_RELEASE = 0.45 # must open fingers past this before next pinch
 
     def __init__(self, config_manager: ConfigManager):
         super().__init__()
         self.config_manager = config_manager
         self.camera = Camera(index=0, width=960, height=540)
-        self.tracker = HandTracker(max_num_hands=1, detection_confidence=0.7, tracking_confidence=0.6)
+        self.tracker = HandTracker(max_num_hands=2, detection_confidence=0.7, tracking_confidence=0.6)
         self.recognizer = GestureRecognizer(pinch_threshold=0.32)
         self.action_manager = ActionManager(logger=self._emit_log)
 
         self._running = False
         self._active = False  # camera/gesture active
         self._controls_paused = False
+
+        # On-screen keyboard / two-hand typing state
+        self._keyboard_open = False
+        self._open_palm_close_armed = False
+        self._kb_xy: Dict[int, Tuple[float, float]] = {}
+        self._pinch_active: Dict[int, bool] = {0: False, 1: False}
+        self._last_pinch_time: Dict[int, float] = {0: 0.0, 1: 0.0}
+        self._last_h2_click_time = 0.0
+        self._h2_pinch_active = False
 
         self._last_gesture = "none"
         self._stable_count = 0
@@ -129,35 +146,61 @@ class GestureWorker(QObject):
             self._fps = self._fps_smooth
 
             hands = self.tracker.process(frame)
+            # Order hands left-to-right in the mirrored view so Hand 1 / Hand 2 stay consistent.
+            hands.sort(key=lambda h: h.landmarks[0][0] if h.landmarks else 0.0)
+
             gesture_name = "none"
             confidence = 0.0
             action_label = "None"
             performed_message = ""
+            kb_pointers: list = []
 
             if hands:
                 hand = hands[0]
-                frame = self.tracker.draw(frame, [hand])
+                frame = self.tracker.draw(frame, hands)
+                self._draw_hand_badges(frame, hands)
+
                 result = self.recognizer.recognize(hand)
                 gesture_name = result.name
                 confidence = result.confidence
                 self._update_stability(gesture_name)
 
-                stable = self._stable_count >= int(settings.get("gesture_stability_frames", 6))
+                stability_needed = int(settings.get("gesture_stability_frames", 6))
+                stable = self._stable_count >= stability_needed
                 mapping = self.config_manager.config.get("mappings", {})
                 action_name = mapping.get(gesture_name, "none")
 
-                # Handle pause state: only allow pause toggle gesture to resume.
+                if gesture_name != "open_palm":
+                    self._open_palm_close_armed = True
+
                 if self.action_manager.controls_paused:
-                    if gesture_name == "open_palm" and stable:
-                        performed_message = self._maybe_execute("open_palm", action_name, settings, now, hand, frame)
+                    if action_name == "pause_controls" and stable:
+                        performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
+                        action_label = performed_message or "Controls paused"
                     else:
-                        action_label = "Paused (show open palm to resume)"
+                        action_label = "Paused (Ctrl+Shift+P or Pause button to resume)"
+                elif self._keyboard_open:
+                    # On-screen keyboard typing mode: both hands aim + pinch to type.
+                    kb_pointers = self._handle_keyboard_mode(hands, settings, now)
+                    action_label = "Keyboard mode: pinch keys to type (2 hands)"
+                    if gesture_name == "open_palm" and self._open_palm_close_armed and self._stable_count >= max(stability_needed, 10):
+                        self._open_palm_close_armed = False
+                        self.keyboard_toggle_requested.emit()
+                        performed_message = "Closing on-screen keyboard"
+                        action_label = performed_message
                 else:
                     if stable and gesture_name != "none":
                         performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
                         action_label = self._action_label_for(action_name, performed_message)
                     elif gesture_name != "none":
                         action_label = f"Detecting {SUPPORTED_GESTURES.get(gesture_name, gesture_name)}..."
+
+                    # Second hand pinch also acts as a normal left click on desktop.
+                    if len(hands) > 1:
+                        click_msg = self._handle_secondary_hand_click(hands[1], now)
+                        if click_msg and not performed_message:
+                            performed_message = click_msg
+                            action_label = click_msg
             else:
                 self._last_gesture = "none"
                 self._stable_count = 0
@@ -165,7 +208,11 @@ class GestureWorker(QObject):
                 self._cursor_y = None
                 self._last_scroll_y = None
                 self._scroll_accum = 0.0
-                if self.action_manager.controls_paused:
+                self._pinch_active = {0: False, 1: False}
+                self._h2_pinch_active = False
+                if self._keyboard_open:
+                    action_label = "Keyboard open: show your hands to type"
+                elif self.action_manager.controls_paused:
                     action_label = "Paused (no hand detected)"
 
             self._current_gesture = SUPPORTED_GESTURES.get(gesture_name, gesture_name).title() if gesture_name != "none" else "None"
@@ -187,6 +234,9 @@ class GestureWorker(QObject):
                     "active": self._active,
                     "paused": self.action_manager.controls_paused,
                     "hand_detected": bool(hands),
+                    "hands_count": len(hands),
+                    "keyboard_open": self._keyboard_open,
+                    "kb_pointers": kb_pointers,
                 }
             )
 
@@ -197,12 +247,88 @@ class GestureWorker(QObject):
         self.camera.stop()
         self._emit_log("Worker stopped.")
 
+    def _draw_hand_badges(self, frame: np.ndarray, hands: list) -> None:
+        colors = [(238, 211, 34), (182, 114, 244)]  # BGR: cyan for H1, pink for H2
+        names = ["H1", "H2"]
+        for idx, h in enumerate(hands[:2]):
+            if len(h.pixels) <= 5:
+                continue
+            x, y = h.pixels[5]
+            col = colors[idx]
+            cv2.circle(frame, (x, y), 13, col, -1)
+            cv2.putText(frame, names[idx], (x - 11, y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (10, 15, 25), 2, cv2.LINE_AA)
+            # Highlight index fingertip so aiming on keyboard is obvious.
+            ix, iy = h.pixels[8]
+            cv2.circle(frame, (ix, iy), 9, col, 2)
+
+    def _handle_keyboard_mode(self, hands: list, settings: dict, now: float) -> list:
+        pointers: list = []
+        smoothing = max(0.35, float(settings.get("cursor_smoothing", 0.35)))
+        margin = 0.14
+        for slot, hand in enumerate(hands[:2]):
+            lm = hand.landmarks
+            if len(lm) <= 8:
+                continue
+            nx = min(max((lm[8][0] - margin) / (1 - 2 * margin), 0.0), 1.0)
+            ny = min(max((lm[8][1] - margin) / (1 - 2 * margin), 0.0), 1.0)
+            prev = self._kb_xy.get(slot)
+            if prev is not None:
+                nx = prev[0] + (nx - prev[0]) * smoothing
+                ny = prev[1] + (ny - prev[1]) * smoothing
+            self._kb_xy[slot] = (nx, ny)
+
+            pd = pinch_distance(lm)
+            active = self._pinch_active.get(slot, False)
+            if not active and pd < self.PINCH_ENTER:
+                active = True
+                if now - self._last_pinch_time.get(slot, 0.0) >= 0.20:
+                    self._last_pinch_time[slot] = now
+                    self.keyboard_key_pinch.emit(slot, nx, ny)
+            elif active and pd > self.PINCH_RELEASE:
+                active = False
+            self._pinch_active[slot] = active
+            pointers.append((slot, nx, ny, active))
+        return pointers
+
+    def _handle_secondary_hand_click(self, hand, now: float) -> str:
+        lm = hand.landmarks
+        if len(lm) < 21:
+            return ""
+        pd = pinch_distance(lm)
+        clicked = ""
+        if not self._h2_pinch_active and pd < self.PINCH_ENTER:
+            self._h2_pinch_active = True
+            cooldown = float(self.config_manager.get_settings().get("click_cooldown_seconds", 0.8))
+            if now - self._last_h2_click_time >= max(0.4, cooldown * 0.5):
+                self._last_h2_click_time = now
+                res = self.action_manager.perform("mouse_click")
+                if res.performed:
+                    clicked = "Hand 2 pinch -> Left click"
+        elif self._h2_pinch_active and pd > self.PINCH_RELEASE:
+            self._h2_pinch_active = False
+        return clicked
+
+    def set_keyboard_open(self, is_open: bool) -> None:
+        self._keyboard_open = bool(is_open)
+        if is_open:
+            self._open_palm_close_armed = False
+            self._kb_xy = {}
+            self._pinch_active = {0: False, 1: False}
+            self._last_pinch_time = {0: time.time(), 1: time.time()}
+        self._last_action_time["toggle_keyboard"] = time.time()
+
+    def is_keyboard_open(self) -> bool:
+        return self._keyboard_open
+
     def _action_label_for(self, action_name: str, performed_message: str) -> str:
         if performed_message:
             return performed_message
         return SUPPORTED_ACTIONS.get(action_name, action_name)
 
     def _update_stability(self, gesture_name: str) -> None:
+        if gesture_name != self._last_executed_gesture:
+            # Gesture released or changed -> re-arm toggle/discrete triggers.
+            self._last_executed_gesture = "none"
         if gesture_name == self._last_gesture:
             self._stable_count += 1
         else:
@@ -218,6 +344,11 @@ class GestureWorker(QObject):
             cooldown = float(settings.get("click_cooldown_seconds", 0.8))
         if action_name in {"mouse_move", "scroll"}:
             cooldown = 0.0
+        if action_name == "toggle_keyboard":
+            cooldown = max(1.5, cooldown)
+            # Must release gesture before toggling the keyboard again (never flicker on hold).
+            if self._last_executed_gesture == gesture_name:
+                return ""
 
         last_time = self._last_action_time.get(action_name, 0.0)
         if not continuous and (now - last_time) < cooldown:
@@ -227,14 +358,21 @@ class GestureWorker(QObject):
         if not continuous and self._last_executed_gesture == gesture_name and (now - last_time) < (cooldown * 1.5):
             return ""
 
+        if action_name == "toggle_keyboard":
+            self._last_action_time[action_name] = now
+            self._last_executed_gesture = gesture_name
+            self.keyboard_toggle_requested.emit()
+            msg = "Toggled on-screen keyboard"
+            self.log_ready.emit(f"{SUPPORTED_GESTURES.get(gesture_name, gesture_name)} -> {msg}")
+            return msg
+
         kwargs = {}
-        if action_name == "mouse_move":
+        if action_name == "open_app":
+            kwargs = {"app": self.config_manager.get_action_app(gesture_name)}
+        elif action_name == "mouse_move":
             kwargs = self._compute_cursor_target(hand, settings)
             if kwargs is None:
                 return ""
-        elif action_name == "mouse_click":
-            # Prioritize pinch; if moving, stop cursor updates.
-            pass
         elif action_name == "scroll":
             amount = self._compute_scroll_amount(hand, settings)
             if amount == 0:
@@ -438,6 +576,7 @@ class MainWindow(QMainWindow):
         self.resize(1380, 860)
         self.setMinimumSize(1100, 720)
         self.preview_window = CameraPreviewWindow()
+        self.keyboard_window = OnScreenKeyboard()
         self.audio_bridge = AudioBridge()
         self.worker_thread = QThread(self)
         self.worker = GestureWorker(self.config_manager)
@@ -446,6 +585,12 @@ class MainWindow(QMainWindow):
         self.worker.frame_ready.connect(self.on_frame)
         self.worker.status_ready.connect(self.on_status)
         self.worker.log_ready.connect(self.log)
+        self.worker.keyboard_toggle_requested.connect(self.toggle_keyboard_window)
+        self.worker.keyboard_key_pinch.connect(self.on_keyboard_pinch)
+
+        self.keyboard_window.type_requested.connect(self.on_virtual_key)
+        self.keyboard_window.hide_requested.connect(self.hide_keyboard_window)
+        self.keyboard_window.visibility_changed.connect(self.on_keyboard_visibility_changed)
         settings = self.config_manager.get_settings()
         self.snap_detector = SnapDetector(
             snap_threshold=float(settings.get("snap_threshold", 0.18)),
@@ -468,6 +613,8 @@ class MainWindow(QMainWindow):
         self.worker_thread.start()
         QTimer.singleShot(300, self.start_microphone)
         self._position_preview_window()
+        self._position_keyboard_window()
+        self._refresh_guide_text()
         self.log("GestureOS ready. Snap 3 times to activate camera, or use Start Camera.")
 
     def _build_ui(self) -> None:
@@ -507,7 +654,8 @@ class MainWindow(QMainWindow):
         self.btn_preview = QPushButton("Show Preview Window")
         self.btn_start_mic = QPushButton("Start Mic Listening")
         self.btn_stop_mic = QPushButton("Stop Mic")
-        for b in (self.btn_start_cam, self.btn_stop_cam, self.btn_pause, self.btn_preview, self.btn_start_mic, self.btn_stop_mic):
+        self.btn_keyboard = QPushButton("Show Keyboard (Ctrl+Shift+K)")
+        for b in (self.btn_start_cam, self.btn_stop_cam, self.btn_pause, self.btn_keyboard, self.btn_preview, self.btn_start_mic, self.btn_stop_mic):
             controls_row.addWidget(b)
         controls_row.addStretch(1); cam_l.addLayout(controls_row)
         left_l.addWidget(cam_card, 3)
@@ -524,7 +672,7 @@ class MainWindow(QMainWindow):
         st = QLabel("System Status"); st.setObjectName("sectionTitle"); sl.addWidget(st, 0, 0, 1, 2)
         self.lbl_mode = QLabel("Standby"); self.lbl_gesture = QLabel("None"); self.lbl_action = QLabel("None")
         self.lbl_conf = QLabel("0%"); self.lbl_fps = QLabel("0.0"); self.lbl_audio = QLabel("Mic: off")
-        self.lbl_hint = QLabel("Shortcuts: Ctrl+Shift+E camera, Ctrl+Shift+M mic, Ctrl+Shift+P pause, Ctrl+Shift+X emergency stop, Ctrl+Shift+Q quit. Open palm also pauses/resumes.")
+        self.lbl_hint = QLabel("Shortcuts (global): Ctrl+Shift+E camera, Ctrl+Shift+K keyboard, Ctrl+Shift+M mic, Ctrl+Shift+P pause, Ctrl+Shift+X emergency stop, Ctrl+Shift+Q quit.")
         self.lbl_hint.setWordWrap(True); self.lbl_hint.setObjectName("muted")
         rows = [("Mode", self.lbl_mode), ("Detected Gesture", self.lbl_gesture), ("Current Action", self.lbl_action), ("Confidence", self.lbl_conf), ("FPS", self.lbl_fps), ("Audio", self.lbl_audio)]
         for i, (name, value) in enumerate(rows, start=1):
@@ -535,18 +683,24 @@ class MainWindow(QMainWindow):
 
         guide_card = QFrame(); guide_card.setObjectName("card")
         gl = QVBoxLayout(guide_card); gl.setContentsMargins(12,12,12,12)
-        gtitle = QLabel("Gesture Reference"); gtitle.setObjectName("sectionTitle"); gl.addWidget(gtitle)
-        guide = QLabel("Thumbs up: Open Chrome\nThumbs down: Mute/Unmute\nClosed fist: Minimize all windows\nOpen palm: Pause/Resume controls\nPeace sign: Play/Pause media\nIndex point: Move mouse cursor\nPinch (thumb+index): Left click\nTwo fingers (together) move: Scroll\nThree fingers: Switch apps\n\nActivation: Snap 3 times within ~2 seconds.")
-        guide.setObjectName("guideText"); guide.setWordWrap(True); gl.addWidget(guide)
+        gtitle = QLabel("Gesture Reference (live)"); gtitle.setObjectName("sectionTitle"); gl.addWidget(gtitle)
+        self.guide_label = QLabel("")
+        self.guide_label.setObjectName("guideText"); self.guide_label.setWordWrap(True); gl.addWidget(self.guide_label)
+        kb_note = QLabel("On-screen keyboard: point with your index finger(s) and pinch to type. Use BOTH hands at once! Pinching Hide (or open palm again) closes it.")
+        kb_note.setObjectName("muted"); kb_note.setWordWrap(True); gl.addWidget(kb_note)
         right_l.addWidget(guide_card)
 
         settings_card = QFrame(); settings_card.setObjectName("card")
         sgl = QVBoxLayout(settings_card); sgl.setContentsMargins(12,12,12,12)
-        stitle = QLabel("Settings (Gesture Mapping)"); stitle.setObjectName("sectionTitle"); sgl.addWidget(stitle)
-        self.mapping_combos = {}
+        stitle = QLabel("Settings (Gesture Mapping & Apps)"); stitle.setObjectName("sectionTitle"); sgl.addWidget(stitle)
+        app_hint = QLabel("For 'Open custom app', type an app name (chrome, opencode, spotify, edge...) or click Browse to pick any .exe.")
+        app_hint.setObjectName("muted"); app_hint.setWordWrap(True); sgl.addWidget(app_hint)
+        self.mapping_combos: Dict[str, QComboBox] = {}
+        self.app_target_widgets: Dict[str, QWidget] = {}
+        self.app_target_combos: Dict[str, QComboBox] = {}
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll_content = QWidget(); form = QGridLayout(scroll_content)
-        form.setContentsMargins(0,0,0,0); form.setHorizontalSpacing(8); form.setVerticalSpacing(6)
+        form.setContentsMargins(0,0,0,0); form.setHorizontalSpacing(6); form.setVerticalSpacing(6)
         mappings = self.config_manager.config.get("mappings", {})
         for row, (gesture_key, gesture_label) in enumerate(SUPPORTED_GESTURES.items()):
             lbl = QLabel(gesture_label); lbl.setObjectName("fieldLabel")
@@ -557,7 +711,29 @@ class MainWindow(QMainWindow):
             idx = combo.findData(current_action); combo.setCurrentIndex(max(0, idx))
             combo.currentIndexChanged.connect(lambda _i, g=gesture_key, c=combo: self.on_mapping_changed(g, c))
             self.mapping_combos[gesture_key] = combo
-            form.addWidget(lbl, row, 0); form.addWidget(combo, row, 1)
+
+            target_wrap = QWidget()
+            tw_l = QHBoxLayout(target_wrap); tw_l.setContentsMargins(0, 0, 0, 0); tw_l.setSpacing(4)
+            app_combo = QComboBox(); app_combo.setEditable(True)
+            for preset_key in APP_PRESETS.keys():
+                app_combo.addItem(preset_key)
+            current_app = self.config_manager.get_action_app(gesture_key)
+            if app_combo.findText(current_app) < 0:
+                app_combo.addItem(current_app)
+            app_combo.setCurrentText(current_app)
+            app_combo.activated.connect(lambda _i, g=gesture_key: self.on_app_target_changed(g))
+            if app_combo.lineEdit() is not None:
+                app_combo.lineEdit().editingFinished.connect(lambda g=gesture_key: self.on_app_target_changed(g))
+            browse_btn = QPushButton("Browse"); browse_btn.setFixedWidth(62)
+            browse_btn.clicked.connect(lambda _checked=False, g=gesture_key: self.browse_app_for_gesture(g))
+            tw_l.addWidget(app_combo, 1); tw_l.addWidget(browse_btn)
+
+            self.app_target_combos[gesture_key] = app_combo
+            self.app_target_widgets[gesture_key] = target_wrap
+            target_wrap.setVisible(current_action == "open_app")
+
+            form.addWidget(lbl, row, 0); form.addWidget(combo, row, 1); form.addWidget(target_wrap, row, 2)
+        form.setColumnStretch(1, 1); form.setColumnStretch(2, 1)
         scroll.setWidget(scroll_content); sgl.addWidget(scroll, 1)
         toggles = QHBoxLayout()
         self.chk_preview = QCheckBox("Show preview window"); self.chk_preview.setChecked(True); self.chk_preview.toggled.connect(self.on_preview_toggled)
@@ -573,6 +749,7 @@ class MainWindow(QMainWindow):
         self.btn_preview.clicked.connect(self.show_preview_window)
         self.btn_start_mic.clicked.connect(self.start_microphone)
         self.btn_stop_mic.clicked.connect(self.stop_microphone)
+        self.btn_keyboard.clicked.connect(self.toggle_keyboard_window)
 
     def _apply_style(self) -> None:
         self.setStyleSheet("""
@@ -606,6 +783,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+P"), self, activated=self.force_pause)
         QShortcut(QKeySequence("Ctrl+Shift+Q"), self, activated=self.close)
         QShortcut(QKeySequence("Ctrl+Shift+X"), self, activated=self.emergency_stop)
+        QShortcut(QKeySequence("Ctrl+Shift+K"), self, activated=self.toggle_keyboard_window)
 
     def _setup_global_hotkeys(self) -> None:
         self.global_hotkeys = GlobalHotkeys(self)
@@ -614,6 +792,7 @@ class MainWindow(QMainWindow):
         self.global_hotkeys.pause_controls.connect(self.force_pause)
         self.global_hotkeys.emergency_stop.connect(self.emergency_stop)
         self.global_hotkeys.quit_app.connect(self.close)
+        self.global_hotkeys.toggle_keyboard.connect(self.toggle_keyboard_window)
         self.global_hotkeys.registered_changed.connect(self._on_global_hotkeys_state)
         self.global_hotkeys.start()
 
@@ -628,6 +807,100 @@ class MainWindow(QMainWindow):
         x = geo.x() + geo.width() - self.preview_window.width() - 24
         y = geo.y() + 24
         self.preview_window.move(x, y)
+
+    def _position_keyboard_window(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.keyboard_window.position_bottom_center(screen.availableGeometry())
+
+    # ---- On-screen keyboard (two-hand pinch typing) ----
+
+    def show_keyboard_window(self) -> None:
+        if self.keyboard_window.isVisible():
+            return
+        self._position_keyboard_window()
+        self.keyboard_window.show()
+        self.keyboard_window.raise_()
+        self.worker.set_keyboard_open(True)
+        self.btn_keyboard.setText("Hide Keyboard (Ctrl+Shift+K)")
+        self.log("On-screen keyboard opened. Aim with index finger(s) and pinch keys to type.")
+
+    def hide_keyboard_window(self) -> None:
+        if self.keyboard_window.isVisible():
+            self.keyboard_window.hide()
+        self.worker.set_keyboard_open(False)
+        self.btn_keyboard.setText("Show Keyboard (Ctrl+Shift+K)")
+
+    def toggle_keyboard_window(self) -> None:
+        if self.keyboard_window.isVisible():
+            self.hide_keyboard_window()
+        else:
+            self.show_keyboard_window()
+
+    def on_keyboard_visibility_changed(self, visible: bool) -> None:
+        self.worker.set_keyboard_open(bool(visible))
+        self.btn_keyboard.setText("Hide Keyboard (Ctrl+Shift+K)" if visible else "Show Keyboard (Ctrl+Shift+K)")
+
+    def on_keyboard_pinch(self, hand_slot: int, nx: float, ny: float) -> None:
+        if not self.keyboard_window.isVisible():
+            return
+        key_id = self.keyboard_window.key_at_normalized(nx, ny)
+        if key_id:
+            self.keyboard_window.press_key(key_id)
+
+    def on_virtual_key(self, key: str) -> None:
+        res = self.worker.action_manager.perform("type_key", key=key)
+        if res.performed:
+            self.log(f"Keyboard typed: {key!r}")
+            self.lbl_action.setText(res.message)
+
+    # ---- Custom app targets per gesture ----
+
+    def on_app_target_changed(self, gesture_key: str) -> None:
+        combo = self.app_target_combos.get(gesture_key)
+        if combo is None:
+            return
+        app_text = combo.currentText().strip()
+        if not app_text:
+            return
+        try:
+            self.config_manager.update_action_app(gesture_key, app_text)
+            self.log(f"App for {SUPPORTED_GESTURES.get(gesture_key, gesture_key)} set to: {app_text}")
+            self._refresh_guide_text()
+        except Exception as exc:
+            self.log(f"Invalid app target '{app_text}': {exc}")
+
+    def browse_app_for_gesture(self, gesture_key: str) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Choose program for {SUPPORTED_GESTURES.get(gesture_key, gesture_key)}",
+            "",
+            "Programs (*.exe *.lnk);;All Files (*)",
+        )
+        if path:
+            # Normalize to Windows backslashes for cleaner display/launch
+            clean_path = str(Path(path))
+            self.app_target_combos[gesture_key].setCurrentText(clean_path)
+            self.on_app_target_changed(gesture_key)
+
+    def _refresh_guide_text(self) -> None:
+        lines = []
+        for g_key, g_label in SUPPORTED_GESTURES.items():
+            action = self.config_manager.get_mapping(g_key)
+            if action == "open_app":
+                target = self.config_manager.get_action_app(g_key)
+                desc = f"Open {target}"
+            else:
+                desc = SUPPORTED_ACTIONS.get(action, action)
+            short_label = (
+                g_label.replace("Thumb and index pinch", "Pinch")
+                .replace("Index finger pointing", "Index point")
+                .replace("Two-finger movement", "Two fingers move")
+                .replace("Index finger", "Index")
+            )
+            lines.append(f"{short_label}: {desc}")
+        lines.append("\nActivation: Snap 3 times or Start Camera.")
+        self.guide_label.setText("\n".join(lines))
 
     def show_preview_window(self) -> None:
         self._position_preview_window(); self.preview_window.show(); self.preview_window.raise_(); self.chk_preview.setChecked(True)
@@ -652,6 +925,7 @@ class MainWindow(QMainWindow):
         self._set_chip(self.chip_cam, "CAM: OFF", False); self._set_chip(self.chip_state, "STANDBY", False)
         self.lbl_mode.setText("Standby"); self.lbl_gesture.setText("None"); self.lbl_action.setText("Camera off"); self.lbl_conf.setText("0%"); self.lbl_fps.setText("0.0")
         self.video_label.setPixmap(QPixmap()); self.video_label.setText("Camera is in standby.\nSnap 3 times or press Start Camera."); self.preview_window.set_inactive()
+        self.hide_keyboard_window()
     def toggle_camera(self) -> None:
         self.stop_camera() if self.worker.is_active() else self.start_camera()
     def start_microphone(self) -> None:
@@ -705,17 +979,35 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_mode.setText("Standby"); self._set_chip(self.chip_state, "STANDBY", False)
         self.preview_window.update_status(str(gesture), str(action))
+        if self.keyboard_window.isVisible():
+            self.keyboard_window.update_pointers(status.get("kb_pointers", []))
     def on_mapping_changed(self, gesture_key: str, combo: QComboBox) -> None:
         action_key = combo.currentData()
         if not action_key: return
+        target_wrap = self.app_target_widgets.get(gesture_key)
+        if target_wrap is not None:
+            target_wrap.setVisible(str(action_key) == "open_app")
         try:
-            self.config_manager.update_mapping(gesture_key, str(action_key))
+            app_val = self.app_target_combos[gesture_key].currentText().strip() if str(action_key) == "open_app" else None
+            self.config_manager.update_mapping(gesture_key, str(action_key), app=app_val or None)
             self.log(f"Mapping updated: {SUPPORTED_GESTURES.get(gesture_key, gesture_key)} -> {SUPPORTED_ACTIONS.get(str(action_key), str(action_key))}")
+            self._refresh_guide_text()
         except Exception as exc:
             self.log(f"Failed to update mapping: {exc}")
     def save_settings(self) -> None:
+        for g_key, combo in self.mapping_combos.items():
+            action_key = str(combo.currentData())
+            app_text = self.app_target_combos[g_key].currentText().strip()
+            self.config_manager.config.setdefault("mappings", {})[g_key] = action_key
+            if app_text:
+                try:
+                    self.config_manager.update_action_app(g_key, app_text, save=False)
+                except ValueError as exc:
+                    self.log(f"Skipped invalid app for {g_key}: {exc}")
         self.config_manager.config.setdefault("settings", {})["mirror_camera"] = bool(self.chk_mirror.isChecked())
-        self.config_manager.save(); self.log("Settings saved to config/gestures.json.")
+        self.config_manager.save()
+        self._refresh_guide_text()
+        self.log("Settings saved to config/gestures.json.")
     def _notify(self, title: str, message: str) -> None:
         self.statusBar().showMessage(f"{title}: {message}", 5000); self.log(f"{title}: {message}")
         self._show_toast(title, message)
@@ -769,6 +1061,11 @@ class MainWindow(QMainWindow):
             self.worker_thread.quit(); self.worker_thread.wait(2000)
         except Exception: pass
         try: self.preview_window.close()
+        except Exception: pass
+        try:
+            self.keyboard_window.visibility_changed.disconnect()
+            self.keyboard_window.hide()
+            self.keyboard_window.close()
         except Exception: pass
         super().closeEvent(event)
 
