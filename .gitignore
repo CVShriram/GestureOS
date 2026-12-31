@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDE/editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and runtime
+logs/
+*.log
+*.tmp
+
+# Personal/local
+.env
+.env.*
+*.local.json
+
+# Media recordings (privacy - never store)
+recordings/
+*.mp4
+*.avi
+*.wav
+*.mp3
+screenshots/
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/

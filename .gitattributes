@@ -1,0 +1,5 @@
+# Normalize text files
+* text=auto
+
+# Windows batch files must keep CRLF
+*.bat text eol=crlf
