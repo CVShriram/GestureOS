@@ -186,6 +186,22 @@ def test_thumb_sideways_or_half_up_is_fist_not_thumbs_up():
     assert res.name == "fist"
 
 
+def test_curled_index_pinch_in_front_of_palm_is_pinch_not_fist():
+    """Pinching with a curled index finger (other fingers folded) must be a pinch, never a fist.
+
+    Previously this fell through to `fist`, which fired `minimize_all` (Win+D) on desktop.
+    """
+    r = GestureRecognizer(pinch_threshold=0.32)
+    hand = make_hand({"thumb": False, "index": False, "middle": False, "ring": False, "pinky": False})
+    hand.landmarks[6] = (0.42, 0.53, 0.0)
+    hand.landmarks[7] = (0.43, 0.54, 0.0)
+    hand.landmarks[8] = (0.45, 0.60, 0.0)   # curled index tip out in front of knuckles
+    hand.landmarks[3] = (0.40, 0.62, 0.0)
+    hand.landmarks[4] = (0.395, 0.60, 0.0)  # thumb tip meets index tip (pd ~ 0.246)
+    res = r.recognize(hand)
+    assert res.name == "pinch", f"Expected pinch, got {res.name}"
+
+
 def test_open_palm_never_classified_as_thumbs_up():
     r = GestureRecognizer()
     # Open palm with thumb stretched high/outward: all 4 fingers extended.

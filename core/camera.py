@@ -1,4 +1,4 @@
-"""Camera capture for GestureOS.
+﻿"""Camera capture for GestureOS.
 
 Wraps OpenCV VideoCapture with explicit start/stop so the webcam is
 released when deactivated (privacy + resource requirement).
@@ -6,6 +6,7 @@ released when deactivated (privacy + resource requirement).
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from typing import Optional, Tuple
@@ -39,9 +40,19 @@ class Camera:
             if self._running and self._cap is not None and self._cap.isOpened():
                 return True
             # CAP_DSHOW helps on Windows with startup time / compatibility.
-            cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                # Fallback without backend hint.
+            cap = None
+            try:
+                if sys.platform.startswith("win"):
+                    cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
+            except Exception:
+                cap = None
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                # Fallback without backend hint (works on Windows/macOS/Linux).
                 cap = cv2.VideoCapture(self.index)
             if not cap.isOpened():
                 self._cap = None

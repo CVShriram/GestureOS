@@ -8,6 +8,7 @@ Includes:
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from pathlib import Path
@@ -15,12 +16,13 @@ from typing import Deque, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QSplitter,
     QTextEdit,
     QVBoxLayout,
@@ -44,7 +47,7 @@ from core.app_launcher import APP_PRESETS
 from core.audio_detector import SnapDetector
 from core.camera import Camera
 from core.config_manager import SUPPORTED_ACTIONS, SUPPORTED_GESTURES, ConfigManager
-from core.gesture_recognizer import GestureRecognizer, pinch_distance
+from core.gesture_recognizer import GestureRecognizer, is_pinch_contact, pinch_distance, _is_two_finger_move, _finger_states
 from core.hand_tracker import HandTracker
 from core.hotkeys import GlobalHotkeys
 from ui.keyboard import OnScreenKeyboard
@@ -56,6 +59,16 @@ def _cv_to_qpixmap(frame_bgr: np.ndarray) -> QPixmap:
     bytes_per_line = ch * w
     image = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
     return QPixmap.fromImage(image)
+
+
+def _is_two_finger_pose(lm) -> bool:
+    """True when index+middle are up together and ring/pinky are folded (scroll pose).
+    Used to suppress accidental pinch-clicks while scrolling."""
+    try:
+        states = _finger_states(lm, "Right")
+        return _is_two_finger_move(states, lm)
+    except Exception:
+        return False
 
 
 class AudioBridge(QObject):
@@ -71,15 +84,26 @@ class GestureWorker(QObject):
     keyboard_toggle_requested = Signal()
     keyboard_key_pinch = Signal(int, float, float)  # (hand_slot, keyboard_nx, keyboard_ny)
 
-    PINCH_ENTER = 0.34   # normalized thumb-index distance to start a pinch
-    PINCH_RELEASE = 0.45 # must open fingers past this before next pinch
+    PINCH_ENTER = 0.40          # normalized thumb-index distance to begin a pinch (forgiving)
+    PINCH_RELEASE = 0.56        # must open fingers past this to release the latch
+    PINCH_AIM_HOLD = 0.50       # freeze hover aim while fingers converge (< 0.50) into a pinch
+    PINCH_CONFIRM_FRAMES = 2    # consecutive pinch frames required (rejects 1-frame jitter)
+    PINCH_COOLDOWN = 0.10       # brief anti-bounce only; release latch is the real guard
+    OPEN_PALM_CLOSE_SECONDS = 1.0    # single sustained open palm closes keyboard (as before)
+    TWO_PALM_CLOSE_SECONDS = 0.35    # both open palms lifted together close keyboard quickly
+    OPEN_PALM_OPEN_SECONDS = 0.20    # clean desktop open-palm hold opens keyboard (incl. after pinch)
+    PINCH_TO_PALM_DELAY = 0.20       # brief settle after click so finger unfurl doesn't count
+    DESK_CLICK_RECOVERY_SECONDS = 2.5   # after a click, block fist/app/scroll/Alt+Tab briefly
+    DESK_FIST_HOLD_SECONDS = 1.0        # deliberate fist hold to minimize all (never accidental)
 
     def __init__(self, config_manager: ConfigManager):
         super().__init__()
         self.config_manager = config_manager
-        self.camera = Camera(index=0, width=960, height=540)
+        settings = self.config_manager.get_settings()
+        cam_index = int(settings.get("camera_index", 0))
+        self.camera = Camera(index=cam_index, width=960, height=540)
         self.tracker = HandTracker(max_num_hands=2, detection_confidence=0.7, tracking_confidence=0.6)
-        self.recognizer = GestureRecognizer(pinch_threshold=0.32)
+        self.recognizer = GestureRecognizer(pinch_threshold=0.40)
         self.action_manager = ActionManager(logger=self._emit_log)
 
         self._running = False
@@ -89,11 +113,29 @@ class GestureWorker(QObject):
         # On-screen keyboard / two-hand typing state
         self._keyboard_open = False
         self._open_palm_close_armed = False
+        self._open_palm_since: Optional[float] = None
+        self._two_palm_since: Optional[float] = None
+        # Latched when keyboard is closed by palm gesture: blocks reopening until palms are no
+        # longer being shown (prevents instantly re-opening while user keeps palms raised).
+        self._palm_close_latch = False
+        self._last_typed_at = 0.0
         self._kb_xy: Dict[int, Tuple[float, float]] = {}
+        self._kb_aim_xy: Dict[int, Tuple[float, float]] = {}
         self._pinch_active: Dict[int, bool] = {0: False, 1: False}
+        self._pinch_frames: Dict[int, int] = {0: 0, 1: 0}
         self._last_pinch_time: Dict[int, float] = {0: 0.0, 1: 0.0}
         self._last_h2_click_time = 0.0
         self._h2_pinch_active = False
+
+        # Desktop mouse mode: pinch-to-click latch + guards so pinching/selecting never
+        # minimizes windows (`fist` -> Win+D); open palm opens keyboard after a clean hold.
+        self._desk_pinch_latch = False
+        self._desk_pinch_frames = 0
+        self._last_desk_click_at = -100.0
+        self._last_desk_pinch_seen_at = -100.0
+        self._open_palm_desktop_since: Optional[float] = None
+        self._fist_desktop_since: Optional[float] = None
+        self._desk_aim_held = False
 
         self._last_gesture = "none"
         self._stable_count = 0
@@ -155,10 +197,15 @@ class GestureWorker(QObject):
             performed_message = ""
             kb_pointers: list = []
 
+            typing_view = self._keyboard_open and not self.action_manager.controls_paused
+
             if hands:
                 hand = hands[0]
-                frame = self.tracker.draw(frame, hands)
-                self._draw_hand_badges(frame, hands)
+                # In keyboard mode keep the webcam feed clean & unobstructed behind the translucent
+                # keys (fingertip markers + highlights are drawn by the keyboard overlay itself).
+                if not typing_view:
+                    frame = self.tracker.draw(frame, hands)
+                    self._draw_hand_badges(frame, hands)
 
                 result = self.recognizer.recognize(hand)
                 gesture_name = result.name
@@ -170,7 +217,10 @@ class GestureWorker(QObject):
                 mapping = self.config_manager.config.get("mappings", {})
                 action_name = mapping.get(gesture_name, "none")
 
-                if gesture_name != "open_palm":
+                # Scroll accumulator reset is handled in desktop scroll branch / no-hand path.
+
+                # Pinches while typing must NOT re-arm open-palm-to-close (that closed the keyboard mid-word).
+                if gesture_name not in ("open_palm", "pinch"):
                     self._open_palm_close_armed = True
 
                 if self.action_manager.controls_paused:
@@ -180,23 +230,63 @@ class GestureWorker(QObject):
                     else:
                         action_label = "Paused (Ctrl+Shift+P or Pause button to resume)"
                 elif self._keyboard_open:
-                    # On-screen keyboard typing mode: both hands aim + pinch to type.
+                    # On-screen keyboard typing mode: direct index fingertip + pinch to type.
                     kb_pointers = self._handle_keyboard_mode(hands, settings, now)
-                    action_label = "Keyboard mode: pinch keys to type (2 hands)"
-                    if gesture_name == "open_palm" and self._open_palm_close_armed and self._stable_count >= max(stability_needed, 10):
-                        self._open_palm_close_armed = False
-                        self.keyboard_toggle_requested.emit()
-                        performed_message = "Closing on-screen keyboard"
-                        action_label = performed_message
+                    action_label = "Keyboard: point at a key and pinch to type"
+
+                    two_palm_close_seconds = float(settings.get("two_palm_close_seconds", self.TWO_PALM_CLOSE_SECONDS))
+                    open_palm_close_seconds = float(settings.get("open_palm_close_seconds", self.OPEN_PALM_CLOSE_SECONDS))
+                    # Two palms lifted together -> close keyboard quickly ("both palms up = exit").
+                    two_palms = (
+                        len(hands) >= 2
+                        and not any(self._pinch_active.values())
+                        and all(self.recognizer.recognize(hh).name == "open_palm" for hh in hands[:2])
+                    )
+                    if two_palms:
+                        if self._two_palm_since is None:
+                            self._two_palm_since = now
+                        if (now - self._two_palm_since) >= two_palm_close_seconds and (now - self._last_typed_at) >= 0.4:
+                            self._two_palm_since = None
+                            self._open_palm_since = None
+                            self._open_palm_close_armed = False
+                            # Latch so keeping both palms raised cannot instantly reopen keyboard.
+                            self._palm_close_latch = True
+                            self._last_executed_gesture = "open_palm"
+                            self._last_action_time["toggle_keyboard"] = now
+                            self.keyboard_toggle_requested.emit()
+                            performed_message = "Both palms detected: closing keyboard"
+                            action_label = performed_message
+                    else:
+                        self._two_palm_since = None
+
+                    # Single sustained open palm still closes keyboard (existing path).
+                    if (
+                        not performed_message
+                        and gesture_name == "open_palm"
+                        and self._open_palm_close_armed
+                        and not any(self._pinch_active.values())
+                    ):
+                        if self._open_palm_since is None:
+                            self._open_palm_since = now
+                        held = now - self._open_palm_since
+                        if held >= open_palm_close_seconds and (now - self._last_typed_at) >= 0.8:
+                            self._open_palm_since = None
+                            self._open_palm_close_armed = False
+                            # Latch until hand pose changes so continuing to hold this palm cannot reopen.
+                            self._last_executed_gesture = "open_palm"
+                            self._last_action_time["toggle_keyboard"] = now
+                            self.keyboard_toggle_requested.emit()
+                            performed_message = "Closing on-screen keyboard"
+                            action_label = performed_message
+                    elif not two_palms:
+                        self._open_palm_since = None
                 else:
-                    if stable and gesture_name != "none":
-                        performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
-                        action_label = self._action_label_for(action_name, performed_message)
-                    elif gesture_name != "none":
-                        action_label = f"Detecting {SUPPORTED_GESTURES.get(gesture_name, gesture_name)}..."
+                    performed_message, action_label = self._handle_desktop_mode(
+                        hand, gesture_name, action_name, mapping, settings, now, stable, frame
+                    )
 
                     # Second hand pinch also acts as a normal left click on desktop.
-                    if len(hands) > 1:
+                    if len(hands) > 1 and not self._desk_pinch_latch:
                         click_msg = self._handle_secondary_hand_click(hands[1], now)
                         if click_msg and not performed_message:
                             performed_message = click_msg
@@ -208,8 +298,16 @@ class GestureWorker(QObject):
                 self._cursor_y = None
                 self._last_scroll_y = None
                 self._scroll_accum = 0.0
-                self._pinch_active = {0: False, 1: False}
+                # Do NOT clear pinch latches here: brief tracking dropouts mid-pinch
+                # used to re-arm the latch and fire/click twice. Latches clear only on release.
+                self._open_palm_since = None
+                self._two_palm_since = None
+                self._open_palm_desktop_since = None
+                self._fist_desktop_since = None
+                self._desk_pinch_frames = 0
+                self._desk_aim_held = False
                 self._h2_pinch_active = False
+                # Keep _palm_close_latch: user may still be holding palms up while tracking drops.
                 if self._keyboard_open:
                     action_label = "Keyboard open: show your hands to type"
                 elif self.action_manager.controls_paused:
@@ -222,7 +320,8 @@ class GestureWorker(QObject):
             elif action_label != "None":
                 self._current_action = action_label
 
-            self._draw_overlay(frame, self._current_gesture, self._current_action, self._fps, self.action_manager.controls_paused)
+            if not typing_view:
+                self._draw_overlay(frame, self._current_gesture, self._current_action, self._fps, self.action_manager.controls_paused)
 
             self.frame_ready.emit(frame)
             self.status_ready.emit(
@@ -261,34 +360,259 @@ class GestureWorker(QObject):
             ix, iy = h.pixels[8]
             cv2.circle(frame, (ix, iy), 9, col, 2)
 
+    def _smooth_kb_point(self, slot: int, raw_x: float, raw_y: float, settings: dict) -> Tuple[float, float]:
+        """Speed-adaptive smoothing: low-pass at rest (kills jitter), fast follow on motion (no lag)."""
+        prev = self._kb_xy.get(slot)
+        if prev is None:
+            return (raw_x, raw_y)
+        base_setting = float(settings.get("cursor_smoothing", 0.35))
+        if base_setting >= 0.99:
+            return (raw_x, raw_y)
+        dx = raw_x - prev[0]
+        dy = raw_y - prev[1]
+        movement = math.hypot(dx, dy)
+        rest_alpha = min(0.32, max(0.18, base_setting * 0.7))
+        alpha = rest_alpha + min(0.92 - rest_alpha, movement * 28.0)
+        return (prev[0] + dx * alpha, prev[1] + dy * alpha)
+
     def _handle_keyboard_mode(self, hands: list, settings: dict, now: float) -> list:
+        """Direct fingertip mapping + pinch latch for overlay typing.
+
+        `hand.landmarks` were measured on the (already mirrored) camera frame and the keyboard
+        overlay sits directly on that displayed image, so fingertip (lm[8]) normalized coords
+        map 1:1 (identity) onto the keyboard overlay with no margin stretching.
+        """
+        pinch_enter = float(settings.get("pinch_enter", self.PINCH_ENTER))
+        pinch_release = float(settings.get("pinch_release", self.PINCH_RELEASE))
+        pinch_aim_hold = float(settings.get("pinch_aim_hold", self.PINCH_AIM_HOLD))
+        pinch_confirm = int(settings.get("pinch_confirm_frames", self.PINCH_CONFIRM_FRAMES))
+        pinch_cooldown = float(settings.get("pinch_cooldown_seconds", self.PINCH_COOLDOWN))
         pointers: list = []
-        smoothing = max(0.35, float(settings.get("cursor_smoothing", 0.35)))
-        margin = 0.14
         for slot, hand in enumerate(hands[:2]):
             lm = hand.landmarks
-            if len(lm) <= 8:
+            if len(lm) <= 17:
                 continue
-            nx = min(max((lm[8][0] - margin) / (1 - 2 * margin), 0.0), 1.0)
-            ny = min(max((lm[8][1] - margin) / (1 - 2 * margin), 0.0), 1.0)
-            prev = self._kb_xy.get(slot)
-            if prev is not None:
-                nx = prev[0] + (nx - prev[0]) * smoothing
-                ny = prev[1] + (ny - prev[1]) * smoothing
-            self._kb_xy[slot] = (nx, ny)
+            raw_x = min(max(float(lm[8][0]), 0.0), 1.0)
+            raw_y = min(max(float(lm[8][1]), 0.0), 1.0)
+            sx, sy = self._smooth_kb_point(slot, raw_x, raw_y, settings)
+            self._kb_xy[slot] = (sx, sy)
 
             pd = pinch_distance(lm)
             active = self._pinch_active.get(slot, False)
-            if not active and pd < self.PINCH_ENTER:
-                active = True
-                if now - self._last_pinch_time.get(slot, 0.0) >= 0.20:
-                    self._last_pinch_time[slot] = now
-                    self.keyboard_key_pinch.emit(slot, nx, ny)
-            elif active and pd > self.PINCH_RELEASE:
-                active = False
+            emit_now = False
+
+            if active:
+                # Require a clear release before any further keypress (consecutive identical
+                # letters still work through separate pinches).
+                if pd > pinch_release:
+                    active = False
+                    self._pinch_frames[slot] = 0
+            else:
+                if pd < pinch_enter:
+                    self._pinch_frames[slot] = self._pinch_frames.get(slot, 0) + 1
+                    if (
+                        self._pinch_frames[slot] >= max(1, pinch_confirm)
+                        and now - self._last_pinch_time.get(slot, 0.0) >= max(0.0, pinch_cooldown)
+                    ):
+                        active = True
+                        self._last_pinch_time[slot] = now
+                        self._last_typed_at = now
+                        emit_now = True
+                else:
+                    self._pinch_frames[slot] = 0
+
+            # Track fingertip only while fingers are clearly apart. During convergence and the
+            # pinch itself, keep the pre-pinch aim so index curl cannot drift to a neighbor.
+            if not active and pd >= pinch_aim_hold:
+                self._kb_aim_xy[slot] = (sx, sy)
+
             self._pinch_active[slot] = active
-            pointers.append((slot, nx, ny, active))
+            aim = self._kb_aim_xy.get(slot, (sx, sy))
+            if emit_now:
+                self.keyboard_key_pinch.emit(slot, aim[0], aim[1])
+            # While pinching, pointer/highlight stay on the frozen aim so the highlighted key
+            # before pinching is exactly the key that gets typed.
+            pointers.append((slot, aim[0], aim[1], active))
         return pointers
+
+    def _handle_desktop_mode(
+        self,
+        hand,
+        gesture_name: str,
+        action_name: str,
+        mapping: dict,
+        settings: dict,
+        now: float,
+        stable: bool,
+        frame,
+    ) -> Tuple[str, str]:
+        """Desktop control when the virtual keyboard is CLOSED.
+
+        - Index point moves the cursor immediately (no 6-frame stability gate). Cursor stops as
+          soon as thumb approaches index (pd < PINCH_AIM_HOLD) so curling to pinch never drags
+          the cursor off the icon you aimed at.
+        - Pinch fires ONE left click at the current cursor position after 2 close frames, with a
+          release latch (must separate fingers past PINCH_RELEASE before clicking again).
+        - After a pinch click, a clean open palm (held briefly) opens the keyboard so you can type
+          immediately (pinch search bar -> open palm -> type -> two palms to exit).
+        - While pinching or within click-recovery, `fist` (Win+D), app launches, Alt+Tab and scroll
+          cannot fire. A deliberate clean fist held >= 1.0s still minimizes all.
+        """
+        performed_message = ""
+        action_label = "Point with index finger to aim, pinch to click"
+        lm = hand.landmarks
+        if len(lm) < 21:
+            return "", "Show your hand to control the mouse"
+
+        pd = pinch_distance(lm)
+        just_clicked = False
+        pinch_mapped_to_click = mapping.get("pinch", "mouse_click") == "mouse_click"
+        # Do NOT treat as a click when the user is doing a two-finger scroll pose
+        # (index+middle extended together) — this prevents accidental clicks while scrolling.
+        scroll_pose = gesture_name == "two_finger_move" or mapping.get("two_finger_move") == "scroll" and gesture_name == "two_finger_move"
+        two_finger_pose = bool(_is_two_finger_pose(lm))
+        pinch_now = pinch_mapped_to_click and is_pinch_contact(lm, self.PINCH_ENTER) and not two_finger_pose
+        palm_now = gesture_name == "open_palm"
+
+        pinch_enter = float(settings.get("pinch_enter", self.PINCH_ENTER))
+        pinch_release = float(settings.get("pinch_release", self.PINCH_RELEASE))
+        pinch_aim_hold = float(settings.get("pinch_aim_hold", self.PINCH_AIM_HOLD))
+        pinch_confirm = int(settings.get("pinch_confirm_frames", self.PINCH_CONFIRM_FRAMES))
+        click_recovery = float(settings.get("desk_click_recovery_seconds", self.DESK_CLICK_RECOVERY_SECONDS))
+        fist_hold = float(settings.get("desk_fist_hold_seconds", self.DESK_FIST_HOLD_SECONDS))
+        open_palm_hold = float(settings.get("open_palm_open_seconds", self.OPEN_PALM_OPEN_SECONDS))
+        pinch_to_palm_delay = float(settings.get("pinch_to_palm_delay", self.PINCH_TO_PALM_DELAY))
+
+        if pd < pinch_release:
+            self._last_desk_pinch_seen_at = now
+
+        if self._desk_pinch_latch:
+            if pd > pinch_release:
+                self._desk_pinch_latch = False
+                self._desk_pinch_frames = 0
+        elif pinch_mapped_to_click:
+            if is_pinch_contact(lm, pinch_enter) and not two_finger_pose:
+                self._desk_pinch_frames += 1
+                if self._desk_pinch_frames >= max(1, pinch_confirm):
+                    # Latch even if inside anti-bounce cooldown so holding never machine-guns clicks.
+                    self._desk_pinch_latch = True
+                    self._desk_pinch_frames = 0
+                    click_gap = min(0.35, max(0.15, float(settings.get("click_cooldown_seconds", 0.8)) * 0.5))
+                    if now - self._last_desk_click_at >= click_gap:
+                        self._last_desk_click_at = now
+                        self._desk_aim_held = False
+                        res = self.action_manager.perform("mouse_click")
+                        if res.performed:
+                            self._last_action_time["mouse_click"] = now
+                            self._last_executed_gesture = "pinch"
+                            self.log_ready.emit(f"{SUPPORTED_GESTURES.get('pinch', 'Pinch')} -> {res.message}")
+                            just_clicked = True
+            else:
+                self._desk_pinch_frames = 0
+
+        if self._desk_pinch_latch:
+            # Thumb and index are close/touching: never run any other desktop gesture while pinching.
+            self._open_palm_desktop_since = None
+            self._fist_desktop_since = None
+            if just_clicked:
+                return "Left click", "Left click"
+            return "", "Pinch held (release fingers to click again)"
+
+        in_click_recovery = (now - self._last_desk_click_at) < click_recovery
+
+        # If keyboard was closed by palm gesture, keep it closed until palms are no longer raised.
+        if self._palm_close_latch:
+            if palm_now:
+                return "", "Palms held — lower hands to control cursor"
+            self._palm_close_latch = False
+
+        # A clean, brief palm hold opens the keyboard. This includes the natural flow:
+        # point at search bar -> pinch click -> open palm -> type.
+        if palm_now:
+            self._open_palm_desktop_since = self._open_palm_desktop_since or now
+        else:
+            self._open_palm_desktop_since = None
+
+        if gesture_name == "fist" and not in_click_recovery and (now - self._last_desk_pinch_seen_at) >= 1.5:
+            if self._fist_desktop_since is None:
+                self._fist_desktop_since = now
+        else:
+            self._fist_desktop_since = None
+
+        if palm_now and mapping.get("open_palm") == "toggle_keyboard":
+            # Clean palm hold opens keyboard (after pinch click or from a fresh palm).
+            since_pinch = now - self._last_desk_pinch_seen_at
+            if since_pinch < pinch_to_palm_delay:
+                action_label = "Open palm to show keyboard..."
+                return performed_message, action_label
+            palm_hold = now - (self._open_palm_desktop_since or now)
+            if palm_hold >= open_palm_hold and stable:
+                performed_message = self._maybe_execute("open_palm", "toggle_keyboard", settings, now, hand, frame)
+                action_label = self._action_label_for("toggle_keyboard", performed_message) or "Opening keyboard..."
+            else:
+                action_label = "Hold open palm to show keyboard..."
+            return performed_message, action_label
+
+        # Two-finger scroll: keep it responsive even when gesture stability flickers.
+        # (User holds index+middle up together and moves hand up/down to scroll.)
+        is_scroll_gesture = gesture_name == "two_finger_move"
+        mapped_to_scroll = action_name == "scroll"
+        if is_scroll_gesture and mapped_to_scroll:
+            # Avoid accidental click latch/aim artifacts interfering.
+            self._desk_aim_held = False
+            performed_message = self._maybe_execute("two_finger_move", "scroll", settings, now, hand, frame)
+            action_label = performed_message or "Scrolling (two fingers up/down)"
+            return performed_message, action_label
+        else:
+            # Leaving scroll pose: reset so next scroll starts cleanly.
+            self._last_scroll_y = None
+            self._scroll_accum = 0.0
+
+        if in_click_recovery:
+            # After clicking an icon you naturally open/relax your fingers: allow aiming with index
+            # finger but block minimize-all, scroll, app launches and Alt+Tab. Palm open is handled above.
+            self._desk_aim_held = False
+            if gesture_name == "index_point" and action_name == "mouse_move" and pd >= pinch_aim_hold:
+                performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
+                action_label = "Aim at target and pinch to click"
+            else:
+                action_label = "Pinch to click, or open palm for keyboard"
+            return performed_message, action_label
+
+        if gesture_name == "index_point" and action_name == "mouse_move":
+            if pd >= pinch_aim_hold:
+                self._desk_aim_held = False
+                performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
+                action_label = "Aim at target and pinch to click"
+            else:
+                # Entering pinch convergence: settle once on the exact fingertip (no smoothing lag),
+                # then hold still so curling the index finger never drags off the target icon.
+                if not self._desk_aim_held:
+                    settle_settings = dict(settings, cursor_smoothing=1.0)
+                    performed_message = self._maybe_execute(gesture_name, action_name, settle_settings, now, hand, frame)
+                    self._desk_aim_held = True
+                action_label = "Ready to pinch-click"
+        elif action_name == "minimize_all":
+            if (
+                gesture_name == "fist"
+                and stable
+                and self._fist_desktop_since is not None
+                and (now - self._fist_desktop_since) >= fist_hold
+                and (now - self._last_desk_pinch_seen_at) >= 1.5
+            ):
+                performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
+                action_label = self._action_label_for(action_name, performed_message)
+            elif gesture_name == "fist":
+                action_label = f"Hold clean fist {fist_hold:.1f}s to minimize all"
+        else:
+            allow_pinch_discrete = gesture_name == "pinch" and not pinch_mapped_to_click
+            if (stable or allow_pinch_discrete) and gesture_name != "none" and not (gesture_name == "pinch" and pinch_mapped_to_click):
+                performed_message = self._maybe_execute(gesture_name, action_name, settings, now, hand, frame)
+                action_label = self._action_label_for(action_name, performed_message)
+            elif gesture_name not in ("pinch", "none"):
+                action_label = f"Detecting {SUPPORTED_GESTURES.get(gesture_name, gesture_name)}..."
+
+        return performed_message, action_label
 
     def _handle_secondary_hand_click(self, hand, now: float) -> str:
         lm = hand.landmarks
@@ -303,6 +627,7 @@ class GestureWorker(QObject):
                 self._last_h2_click_time = now
                 res = self.action_manager.perform("mouse_click")
                 if res.performed:
+                    self._last_desk_click_at = now
                     clicked = "Hand 2 pinch -> Left click"
         elif self._h2_pinch_active and pd > self.PINCH_RELEASE:
             self._h2_pinch_active = False
@@ -312,9 +637,19 @@ class GestureWorker(QObject):
         self._keyboard_open = bool(is_open)
         if is_open:
             self._open_palm_close_armed = False
+            self._open_palm_since = None
+            self._two_palm_since = None
+            self._palm_close_latch = False
             self._kb_xy = {}
-            self._pinch_active = {0: False, 1: False}
-            self._last_pinch_time = {0: time.time(), 1: time.time()}
+            self._kb_aim_xy = {}
+            self._pinch_frames = {0: 0, 1: 0}
+            # Each hand must show open (unpinched) fingers once before typing, so opening the
+            # keyboard while already pinching never types a stray character.
+            self._pinch_active = {0: True, 1: True}
+            self._last_pinch_time = {0: 0.0, 1: 0.0}
+            self._last_typed_at = 0.0
+        else:
+            self._two_palm_since = None
         self._last_action_time["toggle_keyboard"] = time.time()
 
     def is_keyboard_open(self) -> bool:
@@ -384,7 +719,7 @@ class GestureWorker(QObject):
             self._last_action_time[action_name] = now
             if not continuous:
                 self._last_executed_gesture = gesture_name
-            self.log_ready.emit(f"{SUPPORTED_GESTURES.get(gesture_name, gesture_name)} -> {result.message}")
+                self.log_ready.emit(f"{SUPPORTED_GESTURES.get(gesture_name, gesture_name)} -> {result.message}")
             return result.message
         # For continuous moves, don't spam logs.
         if continuous and result.ok:
@@ -427,23 +762,57 @@ class GestureWorker(QObject):
         return {"x": int(self._cursor_x), "y": int(self._cursor_y)}
 
     def _compute_scroll_amount(self, hand, settings: dict) -> int:
-        # Use average y of index and middle fingertips; movement up => scroll up.
+        """Scroll by tilting the two-finger pose.
+        - Hold index+middle up together (scroll pose) to activate.
+        - Tilt fingers toward YOUR LEFT  -> scroll DOWN (continuous while tilted).
+        - Tilt fingers toward YOUR RIGHT -> scroll UP (continuous while tilted).
+        - Hold fingers straight up (vertical, ~90°) -> no scroll.
+        Uses camera-frame direction (mirror mode matches user's physical left/right).
+        """
         lm = hand.landmarks
         if len(lm) <= 12:
             return 0
-        y = (lm[8][1] + lm[12][1]) / 2.0
-        if self._last_scroll_y is None:
-            self._last_scroll_y = y
+
+        # Direction of the two fingers (base -> tip). Image y grows downward.
+        base_x = (lm[5][0] + lm[9][0]) / 2.0
+        base_y = (lm[5][1] + lm[9][1]) / 2.0
+        tip_x = (lm[8][0] + lm[12][0]) / 2.0
+        tip_y = (lm[8][1] + lm[12][1]) / 2.0
+
+        dx = tip_x - base_x
+        dy_up = base_y - tip_y  # positive when fingers point upward
+        if dy_up < 0.02:
+            # Fingers not pointing up enough; don't scroll.
+            self._scroll_accum = 0.0
             return 0
-        dy = self._last_scroll_y - y  # positive when hand moved up
-        self._last_scroll_y = y
-        # Dead zone
-        if abs(dy) < 0.003:
+
+        # Angle from vertical: negative = tilted to image-left, positive = tilted to image-right.
+        angle_deg = math.degrees(math.atan2(dx, dy_up))
+
+        # Dead zone around vertical so holding fingers straight up stops scrolling.
+        deadzone = float(settings.get("scroll_tilt_deadzone_deg", 10.0))
+        deadzone = min(max(deadzone, 0.0), 45.0)
+        if abs(angle_deg) <= deadzone:
+            self._scroll_accum = 0.0
             return 0
+
         sens = float(settings.get("scroll_sensitivity", 28))
-        amount = int(dy * sens * 120)
-        # Clamp per-frame to avoid jumps
-        return max(-120, min(120, amount))
+        sens = min(max(sens, 1.0), 100.0)
+        speed_gain = float(settings.get("scroll_speed_gain", 2.4))
+        speed_gain = min(max(speed_gain, 0.2), 10.0)
+        # Speed scales with tilt amount (more tilt = faster).
+        magnitude = (abs(angle_deg) - deadzone) / 25.0  # ~0..2+
+        magnitude = max(0.35, min(magnitude, 3.0))
+        speed = (speed_gain + (sens / 10.0)) * magnitude
+        # User-left tilt (negative angle) => scroll down (negative). Right tilt => scroll up.
+        direction = -1 if angle_deg < 0 else 1
+        self._scroll_accum += direction * speed
+
+        ticks = int(self._scroll_accum)
+        if ticks != 0:
+            self._scroll_accum -= ticks
+            ticks = max(-60, min(60, ticks))
+        return ticks
 
     def _draw_overlay(self, frame: np.ndarray, gesture: str, action: str, fps: float, paused: bool) -> None:
         h, w = frame.shape[:2]
@@ -517,10 +886,13 @@ class GestureWorker(QObject):
 class CameraPreviewWindow(QWidget):
     """Small always-on-top window showing camera + action feedback."""
 
+    geometry_changed = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("GestureOS Preview")
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumSize(320, 240)
         self.resize(360, 270)
         self.video_label = QLabel("Camera inactive")
@@ -557,9 +929,34 @@ class CameraPreviewWindow(QWidget):
         self.action_label.setText("Action: Camera off")
         self._last_pixmap = None
 
+    def video_display_global_rect(self) -> QRect:
+        """Global screen rect actually occupied by the webcam image inside video_label.
+
+        Matches QLabel's AlignCenter + KeepAspectRatio placement (accounting for letterboxing
+        and the 1px border via contentsRect), so overlay keys align 1:1 with video pixels.
+        """
+        lbl = self.video_label
+        cr = lbl.contentsRect()
+        top_left = lbl.mapToGlobal(cr.topLeft())
+        area_w, area_h = max(cr.width(), 1), max(cr.height(), 1)
+        pm = lbl.pixmap()
+        if pm is not None and not pm.isNull():
+            # QLabel draws lbl.pixmap() at its native size centered inside contentsRect().
+            w, h = min(pm.width(), area_w), min(pm.height(), area_h)
+        else:
+            w, h = area_w, area_h
+        x = top_left.x() + (area_w - w) // 2
+        y = top_left.y() + (area_h - h) // 2
+        return QRect(x, y, w, h)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._render_pixmap()
+        self.geometry_changed.emit()
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        self.geometry_changed.emit()
 
     def _render_pixmap(self) -> None:
         if self._last_pixmap is None:
@@ -577,6 +974,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 720)
         self.preview_window = CameraPreviewWindow()
         self.keyboard_window = OnScreenKeyboard()
+        self._preview_restore_geom: Optional[QRect] = None
+        self._last_kb_raise = 0.0
         self.audio_bridge = AudioBridge()
         self.worker_thread = QThread(self)
         self.worker = GestureWorker(self.config_manager)
@@ -591,6 +990,7 @@ class MainWindow(QMainWindow):
         self.keyboard_window.type_requested.connect(self.on_virtual_key)
         self.keyboard_window.hide_requested.connect(self.hide_keyboard_window)
         self.keyboard_window.visibility_changed.connect(self.on_keyboard_visibility_changed)
+        self.preview_window.geometry_changed.connect(self._on_preview_geometry_changed)
         settings = self.config_manager.get_settings()
         self.snap_detector = SnapDetector(
             snap_threshold=float(settings.get("snap_threshold", 0.18)),
@@ -615,6 +1015,7 @@ class MainWindow(QMainWindow):
         self._position_preview_window()
         self._position_keyboard_window()
         self._refresh_guide_text()
+        self._sync_settings_ui_from_config()
         self.log("GestureOS ready. Snap 3 times to activate camera, or use Start Camera.")
 
     def _build_ui(self) -> None:
@@ -735,9 +1136,68 @@ class MainWindow(QMainWindow):
             form.addWidget(lbl, row, 0); form.addWidget(combo, row, 1); form.addWidget(target_wrap, row, 2)
         form.setColumnStretch(1, 1); form.setColumnStretch(2, 1)
         scroll.setWidget(scroll_content); sgl.addWidget(scroll, 1)
+        tuning = QGridLayout()
+        tuning.setHorizontalSpacing(8)
+        tuning.setVerticalSpacing(6)
+        s = self.config_manager.get_settings()
+
+        def spin_d(minv, maxv, step, val, suffix=""):
+            w = QDoubleSpinBox(); w.setRange(minv, maxv); w.setSingleStep(step); w.setDecimals(2); w.setValue(float(val))
+            if suffix: w.setSuffix(suffix)
+            return w
+        def spin_i(minv, maxv, val, suffix=""):
+            w = QSpinBox(); w.setRange(minv, maxv); w.setValue(int(val))
+            if suffix: w.setSuffix(suffix)
+            return w
+
+        self.spin_camera_index = spin_i(0, 10, s.get("camera_index", 0))
+        self.spin_stability = spin_i(1, 30, s.get("gesture_stability_frames", 6), " fr")
+        self.spin_action_cd = spin_d(0.1, 10.0, 0.1, s.get("action_cooldown_seconds", 1.2), " s")
+        self.spin_cursor_smooth = spin_d(0.05, 1.0, 0.05, s.get("cursor_smoothing", 0.35))
+        self.spin_click_cd = spin_d(0.1, 10.0, 0.05, s.get("click_cooldown_seconds", 0.8), " s")
+        self.spin_scroll_sens = spin_i(5, 120, s.get("scroll_sensitivity", 28))
+        self.spin_scroll_deadzone = spin_d(0.0, 45.0, 1.0, s.get("scroll_tilt_deadzone_deg", 10.0), "°")
+        self.spin_scroll_speed = spin_d(0.2, 20.0, 0.1, s.get("scroll_speed_gain", 2.4))
+        self.spin_pinch_enter = spin_d(0.10, 0.95, 0.01, s.get("pinch_enter", 0.40))
+        self.spin_pinch_release = spin_d(0.10, 0.99, 0.01, s.get("pinch_release", 0.56))
+        self.spin_pinch_aim = spin_d(0.10, 0.99, 0.01, s.get("pinch_aim_hold", 0.50))
+        self.spin_pinch_frames = spin_i(1, 10, s.get("pinch_confirm_frames", 2), " fr")
+        self.spin_pinch_cd = spin_d(0.05, 5.0, 0.05, s.get("pinch_cooldown_seconds", 0.35), " s")
+        self.spin_palm_open = spin_d(0.05, 5.0, 0.05, s.get("open_palm_open_seconds", 0.20), " s")
+        self.spin_palm_close = spin_d(0.1, 10.0, 0.1, s.get("open_palm_close_seconds", 1.0), " s")
+        self.spin_two_palm_close = spin_d(0.1, 5.0, 0.05, s.get("two_palm_close_seconds", 0.35), " s")
+        self.spin_pinch_palm_delay = spin_d(0.05, 5.0, 0.05, s.get("pinch_to_palm_delay", 0.20), " s")
+        self.spin_click_recovery = spin_d(0.1, 10.0, 0.1, s.get("desk_click_recovery_seconds", 2.5), " s")
+        self.spin_fist_hold = spin_d(0.1, 5.0, 0.1, s.get("desk_fist_hold_seconds", 1.0), " s")
+        self.spin_snap_threshold = spin_d(0.02, 1.0, 0.01, s.get("snap_threshold", 0.18))
+        self.spin_snap_min = spin_d(0.05, 2.0, 0.05, s.get("snap_min_interval", 0.15), " s")
+        self.spin_snap_max = spin_d(0.2, 4.0, 0.05, s.get("snap_max_interval", 0.7), " s")
+
+        tuning_rows = [
+            ("Camera index", self.spin_camera_index), ("Gesture stability", self.spin_stability),
+            ("Action cooldown", self.spin_action_cd), ("Cursor smoothing", self.spin_cursor_smooth),
+            ("Click cooldown", self.spin_click_cd), ("Scroll sensitivity", self.spin_scroll_sens),
+            ("Scroll tilt deadzone", self.spin_scroll_deadzone), ("Scroll speed", self.spin_scroll_speed),
+            ("Pinch enter", self.spin_pinch_enter), ("Pinch release", self.spin_pinch_release),
+            ("Pinch aim hold", self.spin_pinch_aim), ("Pinch confirm frames", self.spin_pinch_frames),
+            ("Pinch cooldown", self.spin_pinch_cd), ("Palm open hold", self.spin_palm_open),
+            ("Palm close hold", self.spin_palm_close), ("Two-palm close hold", self.spin_two_palm_close),
+            ("Pinch->palm delay", self.spin_pinch_palm_delay), ("Post-click recovery", self.spin_click_recovery),
+            ("Fist hold (minimize)", self.spin_fist_hold), ("Snap threshold", self.spin_snap_threshold),
+            ("Snap min interval", self.spin_snap_min), ("Snap max interval", self.spin_snap_max),
+        ]
+        for i, (label, widget) in enumerate(tuning_rows):
+            r = i // 2
+            c = (i % 2) * 2
+            lbl = QLabel(label); lbl.setObjectName("fieldLabel")
+            tuning.addWidget(lbl, r, c)
+            tuning.addWidget(widget, r, c + 1)
+        tuning_wrap = QWidget(); tuning_wrap.setLayout(tuning)
+        sgl.addWidget(tuning_wrap)
+
         toggles = QHBoxLayout()
         self.chk_preview = QCheckBox("Show preview window"); self.chk_preview.setChecked(True); self.chk_preview.toggled.connect(self.on_preview_toggled)
-        self.chk_mirror = QCheckBox("Mirror camera"); self.chk_mirror.setChecked(bool(self.config_manager.get_settings().get("mirror_camera", True))); self.chk_mirror.toggled.connect(self.on_mirror_toggled)
+        self.chk_mirror = QCheckBox("Mirror camera"); self.chk_mirror.setChecked(bool(s.get("mirror_camera", True))); self.chk_mirror.toggled.connect(self.on_mirror_toggled)
         toggles.addWidget(self.chk_preview); toggles.addWidget(self.chk_mirror); toggles.addStretch(1); sgl.addLayout(toggles)
         self.btn_save_settings = QPushButton("Save Settings"); self.btn_save_settings.clicked.connect(self.save_settings); sgl.addWidget(self.btn_save_settings)
         right_l.addWidget(settings_card, 1)
@@ -809,25 +1269,75 @@ class MainWindow(QMainWindow):
         self.preview_window.move(x, y)
 
     def _position_keyboard_window(self) -> None:
+        self._sync_keyboard_overlay_geometry(force=True)
+
+    def _sync_keyboard_overlay_geometry(self, force: bool = False) -> None:
+        """Keep the keyboard overlay locked exactly over the displayed webcam image."""
+        if not self.keyboard_window.isVisible() and not force:
+            return
+        rect = self.preview_window.video_display_global_rect()
+        if rect.width() < 80 or rect.height() < 60:
+            return
+        cur = (self.keyboard_window.x(), self.keyboard_window.y(), self.keyboard_window.width(), self.keyboard_window.height())
+        tgt = (rect.x(), rect.y(), rect.width(), rect.height())
+        if force or cur != tgt:
+            self.keyboard_window.setGeometry(rect)
+        # Stay above the preview window's video label without ever activating/focusing.
+        now = time.time()
+        if self.keyboard_window.isVisible() and now - self._last_kb_raise > 0.25:
+            self._last_kb_raise = now
+            self.keyboard_window.raise_()
+
+    def _on_preview_geometry_changed(self) -> None:
+        if self.keyboard_window.isVisible():
+            self._sync_keyboard_overlay_geometry(force=True)
+
+    def _prepare_preview_for_keyboard(self) -> None:
+        """Show/size the always-on-top webcam feed to host the transparent overlay below Chrome's bar."""
+        self.chk_preview.setChecked(True)
+        if self._preview_restore_geom is None:
+            self._preview_restore_geom = QRect(self.preview_window.geometry())
         screen = QApplication.primaryScreen()
         if screen:
-            self.keyboard_window.position_bottom_center(screen.availableGeometry())
+            geo = screen.availableGeometry()
+            width = min(880, max(640, int(geo.width() * 0.72)))
+            height = min(560, max(360, int((geo.height() - 100) * 0.92)))
+            height = min(height, geo.height() - 96)
+            width = min(width, geo.width() - 24)
+            x = geo.x() + (geo.width() - width) // 2
+            # Bottom-aligned so Chrome's tabs & search bar at the top remain fully visible.
+            y = geo.y() + geo.height() - height - 6
+            self.preview_window.setGeometry(x, y, width, max(240, height))
+        self.preview_window.show()
+        self.preview_window.raise_()
+        if self.preview_window.layout() is not None:
+            self.preview_window.layout().activate()
 
-    # ---- On-screen keyboard (two-hand pinch typing) ----
+    def _restore_preview_after_keyboard(self) -> None:
+        if self._preview_restore_geom is not None:
+            geom = self._preview_restore_geom
+            self._preview_restore_geom = None
+            self.preview_window.setGeometry(geom)
+
+    # ---- On-screen keyboard (direct fingertip + pinch typing on webcam overlay) ----
 
     def show_keyboard_window(self) -> None:
         if self.keyboard_window.isVisible():
             return
+        self._prepare_preview_for_keyboard()
+        self.keyboard_window.show()  # WA_ShowWithoutActivating: never takes focus from Chrome
         self._position_keyboard_window()
-        self.keyboard_window.show()
         self.keyboard_window.raise_()
         self.worker.set_keyboard_open(True)
         self.btn_keyboard.setText("Hide Keyboard (Ctrl+Shift+K)")
-        self.log("On-screen keyboard opened. Aim with index finger(s) and pinch keys to type.")
+        # Once layout settles after preview resize, re-lock geometry exactly.
+        QTimer.singleShot(50, self._position_keyboard_window)
+        self.log("On-screen keyboard overlaid on webcam. Point at a highlighted key and pinch to type.")
 
     def hide_keyboard_window(self) -> None:
         if self.keyboard_window.isVisible():
             self.keyboard_window.hide()
+        self._restore_preview_after_keyboard()
         self.worker.set_keyboard_open(False)
         self.btn_keyboard.setText("Show Keyboard (Ctrl+Shift+K)")
 
@@ -840,11 +1350,18 @@ class MainWindow(QMainWindow):
     def on_keyboard_visibility_changed(self, visible: bool) -> None:
         self.worker.set_keyboard_open(bool(visible))
         self.btn_keyboard.setText("Hide Keyboard (Ctrl+Shift+K)" if visible else "Show Keyboard (Ctrl+Shift+K)")
+        if visible:
+            self._position_keyboard_window()
+        else:
+            self._restore_preview_after_keyboard()
 
     def on_keyboard_pinch(self, hand_slot: int, nx: float, ny: float) -> None:
         if not self.keyboard_window.isVisible():
             return
-        key_id = self.keyboard_window.key_at_normalized(nx, ny)
+        # Type the key that is highlighted/selected for this hand (with sticky hysteresis),
+        # using the pre-curl aim coordinates supplied by the worker.
+        sticky = self.keyboard_window._hover_keys.get(hand_slot)
+        key_id = self.keyboard_window.resolve_key_at(nx, ny, sticky_key=sticky)
         if key_id:
             self.keyboard_window.press_key(key_id)
 
@@ -901,6 +1418,34 @@ class MainWindow(QMainWindow):
             lines.append(f"{short_label}: {desc}")
         lines.append("\nActivation: Snap 3 times or Start Camera.")
         self.guide_label.setText("\n".join(lines))
+
+    def _sync_settings_ui_from_config(self) -> None:
+        s = self.config_manager.get_settings()
+        pairs = [
+            ("spin_camera_index", "camera_index"), ("spin_stability", "gesture_stability_frames"),
+            ("spin_action_cd", "action_cooldown_seconds"), ("spin_cursor_smooth", "cursor_smoothing"),
+            ("spin_click_cd", "click_cooldown_seconds"), ("spin_scroll_sens", "scroll_sensitivity"),
+            ("spin_scroll_deadzone", "scroll_tilt_deadzone_deg"), ("spin_scroll_speed", "scroll_speed_gain"),
+            ("spin_pinch_enter", "pinch_enter"), ("spin_pinch_release", "pinch_release"),
+            ("spin_pinch_aim", "pinch_aim_hold"), ("spin_pinch_frames", "pinch_confirm_frames"),
+            ("spin_pinch_cd", "pinch_cooldown_seconds"), ("spin_palm_open", "open_palm_open_seconds"),
+            ("spin_palm_close", "open_palm_close_seconds"), ("spin_two_palm_close", "two_palm_close_seconds"),
+            ("spin_pinch_palm_delay", "pinch_to_palm_delay"), ("spin_click_recovery", "desk_click_recovery_seconds"),
+            ("spin_fist_hold", "desk_fist_hold_seconds"), ("spin_snap_threshold", "snap_threshold"),
+            ("spin_snap_min", "snap_min_interval"), ("spin_snap_max", "snap_max_interval"),
+        ]
+        for name, key in pairs:
+            w = getattr(self, name, None)
+            if w is not None and key in s:
+                w.blockSignals(True)
+                try:
+                    w.setValue(s[key])
+                finally:
+                    w.blockSignals(False)
+        if hasattr(self, "chk_mirror"):
+            self.chk_mirror.blockSignals(True)
+            self.chk_mirror.setChecked(bool(s.get("mirror_camera", True)))
+            self.chk_mirror.blockSignals(False)
 
     def show_preview_window(self) -> None:
         self._position_preview_window(); self.preview_window.show(); self.preview_window.raise_(); self.chk_preview.setChecked(True)
@@ -980,6 +1525,7 @@ class MainWindow(QMainWindow):
             self.lbl_mode.setText("Standby"); self._set_chip(self.chip_state, "STANDBY", False)
         self.preview_window.update_status(str(gesture), str(action))
         if self.keyboard_window.isVisible():
+            self._sync_keyboard_overlay_geometry()
             self.keyboard_window.update_pointers(status.get("kb_pointers", []))
     def on_mapping_changed(self, gesture_key: str, combo: QComboBox) -> None:
         action_key = combo.currentData()
@@ -1004,8 +1550,40 @@ class MainWindow(QMainWindow):
                     self.config_manager.update_action_app(g_key, app_text, save=False)
                 except ValueError as exc:
                     self.log(f"Skipped invalid app for {g_key}: {exc}")
-        self.config_manager.config.setdefault("settings", {})["mirror_camera"] = bool(self.chk_mirror.isChecked())
+        settings = self.config_manager.config.setdefault("settings", {})
+        settings["mirror_camera"] = bool(self.chk_mirror.isChecked())
+        # Tuning controls (if present)
+        def _set_if(name, key, cast=float):
+            w = getattr(self, name, None)
+            if w is not None:
+                settings[key] = cast(w.value())
+        _set_if("spin_camera_index", "camera_index", int)
+        _set_if("spin_stability", "gesture_stability_frames", int)
+        _set_if("spin_action_cd", "action_cooldown_seconds", float)
+        _set_if("spin_cursor_smooth", "cursor_smoothing", float)
+        _set_if("spin_click_cd", "click_cooldown_seconds", float)
+        _set_if("spin_scroll_sens", "scroll_sensitivity", int)
+        _set_if("spin_scroll_deadzone", "scroll_tilt_deadzone_deg", float)
+        _set_if("spin_scroll_speed", "scroll_speed_gain", float)
+        _set_if("spin_pinch_enter", "pinch_enter", float)
+        _set_if("spin_pinch_release", "pinch_release", float)
+        _set_if("spin_pinch_aim", "pinch_aim_hold", float)
+        _set_if("spin_pinch_frames", "pinch_confirm_frames", int)
+        _set_if("spin_pinch_cd", "pinch_cooldown_seconds", float)
+        _set_if("spin_palm_open", "open_palm_open_seconds", float)
+        _set_if("spin_palm_close", "open_palm_close_seconds", float)
+        _set_if("spin_two_palm_close", "two_palm_close_seconds", float)
+        _set_if("spin_pinch_palm_delay", "pinch_to_palm_delay", float)
+        _set_if("spin_click_recovery", "desk_click_recovery_seconds", float)
+        _set_if("spin_fist_hold", "desk_fist_hold_seconds", float)
+        _set_if("spin_snap_threshold", "snap_threshold", float)
+        _set_if("spin_snap_min", "snap_min_interval", float)
+        _set_if("spin_snap_max", "snap_max_interval", float)
+        # Keep pinch release safely above enter when possible.
+        if settings.get("pinch_release", 0.56) <= settings.get("pinch_enter", 0.40):
+            settings["pinch_release"] = min(0.99, float(settings.get("pinch_enter", 0.40)) + 0.05)
         self.config_manager.save()
+        self._sync_settings_ui_from_config()
         self._refresh_guide_text()
         self.log("Settings saved to config/gestures.json.")
     def _notify(self, title: str, message: str) -> None:

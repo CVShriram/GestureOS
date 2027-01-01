@@ -43,11 +43,25 @@ SUPPORTED_GESTURES = {
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 2,
     "settings": {
+        "camera_index": 0,
         "gesture_stability_frames": 6,
         "action_cooldown_seconds": 1.2,
         "cursor_smoothing": 0.35,
         "click_cooldown_seconds": 0.8,
         "scroll_sensitivity": 28,
+        "scroll_tilt_deadzone_deg": 10.0,
+        "scroll_speed_gain": 2.4,
+        "pinch_enter": 0.40,
+        "pinch_release": 0.56,
+        "pinch_aim_hold": 0.50,
+        "pinch_confirm_frames": 2,
+        "pinch_cooldown_seconds": 0.35,
+        "open_palm_open_seconds": 0.20,
+        "open_palm_close_seconds": 1.0,
+        "two_palm_close_seconds": 0.35,
+        "pinch_to_palm_delay": 0.20,
+        "desk_click_recovery_seconds": 2.5,
+        "desk_fist_hold_seconds": 1.0,
         "show_camera_preview": True,
         "mirror_camera": True,
         "snap_threshold": 0.18,
@@ -197,17 +211,27 @@ class ConfigManager:
                 return bool(value)
             if isinstance(default, int):
                 v = int(value)
+                if key == "camera_index":
+                    return max(0, min(v, 10))
                 if key == "gesture_stability_frames":
                     return max(1, min(v, 30))
+                if key == "pinch_confirm_frames":
+                    return max(1, min(v, 10))
                 if key == "scroll_sensitivity":
                     return max(5, min(v, 120))
                 return v
             if isinstance(default, float):
                 v = float(value)
-                if key in {"action_cooldown_seconds", "click_cooldown_seconds"}:
-                    return max(0.1, min(v, 10.0))
+                if key in {"action_cooldown_seconds", "click_cooldown_seconds", "desk_click_recovery_seconds", "desk_fist_hold_seconds", "open_palm_open_seconds", "open_palm_close_seconds", "two_palm_close_seconds", "pinch_cooldown_seconds", "pinch_to_palm_delay"}:
+                    return max(0.05, min(v, 10.0))
                 if key == "cursor_smoothing":
                     return max(0.05, min(v, 1.0))
+                if key in {"pinch_enter", "pinch_release", "pinch_aim_hold"}:
+                    return max(0.10, min(v, 0.99))
+                if key == "scroll_tilt_deadzone_deg":
+                    return max(0.0, min(v, 45.0))
+                if key == "scroll_speed_gain":
+                    return max(0.2, min(v, 20.0))
                 if key == "snap_threshold":
                     return max(0.02, min(v, 1.0))
                 if key == "snap_min_interval":

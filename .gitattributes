@@ -3,3 +3,6 @@
 
 # Windows batch files must keep CRLF
 *.bat text eol=crlf
+
+# Shell scripts should use LF
+*.sh text eol=lf

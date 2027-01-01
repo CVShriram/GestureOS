@@ -167,8 +167,12 @@ class ActionManager:
         if x is None or y is None:
             return ActionResult(False, "Mouse move missing coordinates", False)
         screen_w, screen_h = pyautogui.size()
-        x = max(0, min(int(x), screen_w - 1))
-        y = max(0, min(int(y), screen_h - 1))
+        # Keep the cursor slightly inside screen edges:
+        # - (0, 0) triggers PyAutoGUI's fail-safe, which pauses all gesture controls.
+        # - the extreme bottom-right corner is Windows' "Show desktop" button, which
+        #   minimizes all windows if clicked by accident.
+        x = max(4, min(int(x), screen_w - 20))
+        y = max(4, min(int(y), screen_h - 10))
         pyautogui.moveTo(x, y, _pause=False)
         return ActionResult(True, f"Cursor moved ({x}, {y})", True)
 
@@ -183,7 +187,7 @@ class ActionManager:
         # pyautogui.scroll uses positive for up, negative for down on Windows.
         pyautogui.scroll(amount)
         direction = "up" if amount > 0 else "down"
-        return ActionResult(True, f"Scrolled {direction}", True)
+        return ActionResult(True, f"Scrolled {direction} ({amount})", True)
 
     def _switch_app(self, **_: object) -> ActionResult:
         # Small guard to avoid rapid alt-tab storms.

@@ -85,6 +85,21 @@ def _all_four_folded(lm: List[Tuple[float, float, float]]) -> bool:
     )
 
 
+def _pinch_outside_palm(lm: List[Tuple[float, float, float]]) -> bool:
+    """True when thumb+index tips meet out in front of the palm (a pinch ring), not inside a fist.
+
+    When the thumb wraps sideways across a closed fist, both tips sit back near the knuckle line
+    (closer to the wrist than the index knuckle). In a real pinch—even when middle/ring/pinky are
+    curled—the touching tips form a contact point clearly in front of the palm.
+    """
+    wrist = lm[WRIST]
+    mx = (lm[THUMB_TIP][0] + lm[INDEX_TIP][0]) * 0.5
+    my = (lm[THUMB_TIP][1] + lm[INDEX_TIP][1]) * 0.5
+    contact_dist = _dist2d((mx, my, 0.0), wrist)
+    knuckle_dist = _dist2d(lm[INDEX_MCP], wrist) + 1e-6
+    return contact_dist >= knuckle_dist * 0.95
+
+
 def _thumb_extended(lm: List[Tuple[float, float, float]], handedness: str) -> bool:
     """Thumb spread outward from palm (informational only; never used alone for thumbs up)."""
     wrist = lm[WRIST]
@@ -99,9 +114,34 @@ def _thumb_extended(lm: List[Tuple[float, float, float]], handedness: str) -> bo
 
 
 def pinch_distance(lm: List[Tuple[float, float, float]]) -> float:
-    """Normalized thumb-tip to index-tip distance (divided by palm width)."""
-    palm = _dist2d(lm[INDEX_MCP], lm[PINKY_MCP]) + 1e-6
+    """Normalized thumb-tip to index-tip distance relative to palm size.
+
+    Uses max(knuckle span, wrist->middle-knuckle length * 0.85) as the scale so turning
+    the hand sideways/edge-on to the webcam (where knuckle span foreshortens) does NOT
+    inflate pinch distance and block pinches.
+    """
+    palm_w = _dist2d(lm[INDEX_MCP], lm[PINKY_MCP])
+    palm_len = _dist2d(lm[WRIST], lm[MIDDLE_MCP])
+    palm = max(palm_w, palm_len * 0.85, 1e-6)
     return _dist2d(lm[THUMB_TIP], lm[INDEX_TIP]) / palm
+
+
+def is_pinch_contact(lm: List[Tuple[float, float, float]], threshold: float = 0.40) -> bool:
+    """True when thumb and index form a pinch at or below `threshold`.
+
+    More forgiving on real pinches (fingertip landmarks touch slightly apart), while
+    rejecting thumbs up/down and closed fists whose thumb rests tucked inside the palm.
+    """
+    if len(lm) < 21:
+        return False
+    pinch = pinch_distance(lm)
+    if pinch > threshold:
+        return False
+    if _is_thumbs_up(lm) or _is_thumbs_down(lm):
+        return False
+    if _all_four_folded(lm) and not _pinch_outside_palm(lm) and pinch >= 0.20:
+        return False
+    return True
 
 
 def _is_thumbs_up(lm: List[Tuple[float, float, float]]) -> bool:
@@ -182,13 +222,15 @@ def _is_two_finger_move(states: Dict[str, bool], lm: List[Tuple[float, float, fl
         return False
     palm = _dist2d(lm[INDEX_MCP], lm[PINKY_MCP]) + 1e-6
     sep = _dist2d(lm[INDEX_TIP], lm[MIDDLE_TIP]) / palm
-    return sep <= 0.45
+    # Slightly forgiving separation so "two fingers together" is easier to hold while moving.
+    return sep <= 0.55
 
 
 def _is_index_point(states: Dict[str, bool], lm: List[Tuple[float, float, float]]) -> bool:
     if not states["index"] or states["middle"] or states["ring"] or states["pinky"]:
         return False
-    return pinch_distance(lm) >= 0.35
+    # Keep pointing strict enough that it doesn't fight pinch, but not overly strict.
+    return pinch_distance(lm) >= 0.38
 
 
 def _is_three_fingers(states: Dict[str, bool]) -> bool:
@@ -206,7 +248,7 @@ def _finger_states(lm: List[Tuple[float, float, float]], handedness: str) -> Dic
 
 
 class GestureRecognizer:
-    def __init__(self, pinch_threshold: float = 0.32) -> None:
+    def __init__(self, pinch_threshold: float = 0.40) -> None:
         self.pinch_threshold = pinch_threshold
 
     def recognize(self, hand: HandData) -> GestureResult:
@@ -230,11 +272,14 @@ class GestureRecognizer:
             "pinky": 1.0 if states["pinky"] else 0.0,
         }
 
-        # 1. Pinch first (with strict guards so closed fist wrap or thumbs up don't click).
-        if pinch < self.pinch_threshold and not thumbs_up and not thumbs_down:
-            if not fist or pinch < 0.20:
-                conf = max(0.6, min(0.99, 1.0 - (pinch / max(self.pinch_threshold, 1e-3))))
-                return GestureResult("pinch", conf, details)
+        # 1. Pinch first (guarded by is_pinch_contact so closed fist wrap or thumbs up don't click).
+        # A pinch with the index finger curled still counts as a pinch as long as the tips meet
+        # in front of the palm, preventing pinch attempts from falling through to `fist`.
+        # BUT: do not treat as pinch when user is clearly doing a two-finger scroll pose
+        # (index+middle extended together, ring/pinky folded) — prevents accidental clicks while scrolling.
+        if is_pinch_contact(lm, self.pinch_threshold) and not _is_two_finger_move(states, lm):
+            conf = max(0.6, min(0.99, 1.0 - (pinch / max(self.pinch_threshold, 1e-3))))
+            return GestureResult("pinch", conf, details)
 
         # 2. Open palm (all 4 main fingers spread up) -> on-screen keyboard.
         if open_palm:

@@ -1,288 +1,200 @@
-# GestureOS – AI-Powered Touchless Desktop Controller
+﻿# GestureOS - AI-Powered Touchless Desktop Controller
 
-GestureOS is a local Windows desktop app that lets you control your laptop with hand gestures using your built-in webcam. It uses **MediaPipe** hand landmarks + **OpenCV** for real-time tracking, and a simple snap-based activation flow (with manual/keyboard fallbacks).
+GestureOS is a local desktop app that lets you control your computer with hand gestures using your webcam. It uses **MediaPipe** hand landmarks + **OpenCV** for real-time tracking, a snap-based activation flow (with manual/keyboard fallbacks), and a local PySide6 dashboard.
 
 > Privacy-first: all processing happens locally. No cloud APIs, no webcam footage recording, no microphone recordings.
 
-## Features
+## What works now (preserved)
 
-- **Standby mode on startup** (camera off)
-- **Triple finger-snap activation** (3 snaps within ~2 seconds) to turn the camera on
-- **Manual/keyboard fallbacks** (works even if mic is unavailable)
-- **Real-time two-hand tracking** with up to 2 hands (21 landmarks each) + skeleton overlay
-- **Strict gesture recognition** (geometric rules that separate thumbs up from closed fist/open palm, stability checks, cooldowns)
-- **Customizable app launching per gesture**: open Chrome, OpenCode, Spotify, Edge, Firefox, Safari (on macOS), or **any `.exe` via Browse** — configurable in the dashboard and saved to `config/gestures.json`
-- **On-screen touchless QWERTY keyboard** with **two-hand pinch typing** (each hand has its own colored cursor and independent pinch latch; never steals focus from the app you're typing into)
-- **Small top-right preview window** showing your camera feed + detected gesture/action in real time
-- **Polished PySide6 dashboard** (dark/cyan theme) with live status, FPS, live gesture reference, and activity log
-- **Configurable gesture mappings** via `config/gestures.json` (predefined action types only; app targets validated and launched without a shell)
-- **Global emergency controls**: pause/resume, emergency stop, and exit shortcuts
+- Standby mode on startup (camera off)
+- Triple finger-snap activation (3 snaps within ~2 seconds) to turn camera on
+- Manual/keyboard fallbacks (works even if mic is unavailable)
+- Real-time hand tracking (up to 2 hands, 21 landmarks each) + skeleton overlay
+- Gesture recognition with stability checks / cooldowns (same gesture set)
+- Customizable app launching per gesture (presets, `.exe`/`.lnk`/`.app` path, or `http(s)` URL)
+- On-screen touchless QWERTY keyboard with two-hand pinch typing (non-focus-stealing)
+- Small top-right preview window showing camera + detected gesture/action
+- Configurable mappings/settings saved to `config/gestures.json`
 
 ## Gesture Mapping (Default)
 
 | Gesture | Default Action | Customizable? |
 |---|---|---|
-| Thumbs up | Open Chrome (via `open_app` target `chrome`) | Yes — any action or any app |
-| Thumbs down | Mute/unmute system audio | Yes — any action or any app |
+| Thumbs up | Open custom app (default: `chrome`) | Yes |
+| Thumbs down | Mute/unmute system audio | Yes |
 | Closed fist | Minimize all windows | Yes |
-| Open palm | Open/close on-screen keyboard | Yes |
-| Peace sign | Open Spotify | Yes — any action or any app |
+| Open palm | Open on-screen keyboard (hold briefly) | Yes |
+| Two open palms (both hands, keyboard open) | Close on-screen keyboard | - |
+| Peace sign | Open custom app (default: `spotify`) | Yes |
 | Index finger pointing | Move mouse cursor | Yes |
-| Thumb and index pinch | **Left mouse click** (when keyboard is closed) / **Type hovered key** (when keyboard is open) | Yes (desktop action) |
-| Two-finger movement (index+middle together) | Scroll up/down | Yes |
-| Three fingers | Switch applications (Alt+Tab) | Yes |
+| Thumb and index pinch | Left mouse click (keyboard closed) / type hovered key (keyboard open) | Desktop action |
+| Two-finger movement (index+middle together) | Scroll up/down (tilt control) | Yes |
+| Three fingers | Switch applications (Alt+Tab / Cmd+Tab) | Yes |
 
 ### How the On-Screen Keyboard Works
-1. Show **open palm** (or press `Ctrl+Shift+K` / click **Show Keyboard**) to open the keyboard docked at the bottom of your screen.
-2. Once open, **normal gestures pause** and both hands enter **typing mode**:
-   - Move your **index fingertip** to aim. **Hand 1** has a **cyan dot** and **Hand 2** has a **pink dot** directly on the on-screen keyboard.
-   - **Pinch (touch thumb tip to index tip)** while pointing at a key to press it.
-   - **Both hands work simultaneously** and independently — each hand has its own pinch latch (one key press per pinch; release pinch to type the next letter).
-   - Types into whichever application is focused (Notepad, Chrome, VS Code, etc.) because the keyboard never steals window focus.
-   - `Shift` capitalizes the next letter, `Caps` toggles caps lock, `Backspace` deletes, `Enter` presses Enter, `Clear` clears only the keyboard's preview bar.
-3. To close the keyboard: **pinch the `Hide` key**, show **open palm again** (after relaxing your hand), press `Ctrl+Shift+K`, or click the window's close button.
-4. When the keyboard is **closed**, **pinch is a normal left mouse click** again.
+1. Show **open palm** (or press `Ctrl+Shift+K` / click **Show Keyboard**) to open the keyboard over the live webcam preview.
+   - Keys are semi-transparent so you can see your fingers; the hovered key is highlighted.
+2. While the keyboard is open, desktop gestures pause and typing mode is active:
+   - Aim with your **index fingertip** (1:1 to the keyboard overlay).
+   - **Pinch (thumb tip to index tip)** to press the highlighted key.
+   - Aim locks during pinch convergence so the key does not drift.
+   - One key per pinch (release before the next key). `Shift` applies to next letter.
+   - Typing is sent to the currently focused app because the keyboard window does not steal focus.
+3. Close the keyboard by:
+   - **Raising both open palms together** (brief hold), or
+   - Pinch the `Hide` key, or
+   - Press `Ctrl+Shift+K`, or
+   - Hold one relaxed open palm (~1s) without pinching.
+   - While both palms remain raised, the keyboard stays closed until you lower your hands.
 
-### Customizing Which App a Gesture Opens
-Works on any new laptop after cloning your repo:
-1. In the dashboard's **Settings (Gesture Mapping & Apps)** panel, set a gesture (e.g. `Thumbs up`, `Thumbs down`, or `Peace sign`) to **`Open custom app`**.
-2. In the box that appears next to it, either:
-   - Pick/type a preset name: `chrome`, `opencode`, `spotify`, `edge`, `firefox`, `safari` (macOS), `notepad`, `calculator`, `vscode`, `explorer`, `paint`, `taskmgr` — or type an `https://` URL.
-   - Or click **`Browse`** and select any program's `.exe` (or `.lnk` shortcut) file on that laptop.
-3. It saves automatically to `config/gestures.json` and applies immediately.
-> **Note on macOS/Safari:** GestureOS's hotkeys and audio mute are designed for Windows 10/11. Safari is only available on macOS, not Windows — on Windows choose `chrome`, `edge`, or `firefox` (or browse to any browser's `.exe`).
+### How Desktop Mouse Clicking Works (Keyboard Closed)
+- **Aim**: Point with your index finger; cursor follows your fingertip (aim locks as you begin pinching).
+- **Click**: Pinch thumb+index to trigger one left click. Release past the release threshold before the next click.
+- **Click then type flow**: Pinch a target (e.g. search bar), show open palm briefly to open keyboard, type by pinching keys, then show both palms together to close keyboard.
+- **Safety guards**: while pinching / shortly after click, risky actions like minimize/app-switch/scroll are blocked. A deliberate clean fist held briefly can still minimize windows.
+- Cursor movement is clamped away from screen corners (prevents PyAutoGUI fail-safe corner and accidental bottom-right "Show desktop" click).
 
-## Technology Stack
+### Scroll (current behavior)
+- Make the **two-finger pose** (index + middle up together, ring/pinky down).
+- Tilt fingers toward your **left** = scroll down.
+- Tilt fingers toward your **right** = scroll up.
+- Hold fingers straight up (~vertical) = stop scrolling.
+- Scroll speed/deadzone are adjustable in Settings (`Scroll speed`, `Scroll tilt deadzone`).
 
-- **Python** (recommended: 3.10 or 3.11 on Windows)
-- **OpenCV** (`opencv-contrib-python` 4.10.x) for camera capture/display
-- **MediaPipe** for 21-point hand landmark detection
-- **NumPy** for audio/geometry math
-- **PyAutoGUI** for mouse/keyboard desktop control
-- **sounddevice** for microphone input (snap detection)
-- **PySide6** for the desktop dashboard UI
-- **pycaw/comtypes** (Windows) for reliable system mute toggle
+## System requirements
 
-> Compatibility notes:
-> - `mediapipe==0.10.21` is pinned because `0.10.14` was not published for Windows on PyPI, and newer MediaPipe releases removed the classic `mp.solutions.hands` API.
-> - `opencv-contrib-python` (4.10.x) is used instead of `opencv-python` to avoid two OpenCV packages overwriting `cv2` at the same time.
-> - `numpy<2` is pinned for MediaPipe binary compatibility.
+- **Windows 10/11** (fully supported/tested for hotkeys, mute, app switching/minimize behavior)
+- **macOS** (camera/hand tracking/UI can run, but some desktop-control features are OS-specific; see limitations)
+- Python **3.10 or 3.11** recommended (matches pinned MediaPipe wheel)
+- A working webcam
+- Microphone optional (for snap activation; manual activation always available)
 
-## Project Structure
+## Permissions
 
-```text
-GestureOS/
-├── main.py
-├── requirements.txt
-├── README.md
-├── LICENSE
-├── .gitignore
-├── setup.bat
-├── start.bat
-├── config/
-│   └── gestures.json
-├── core/
-│   ├── __init__.py
-│   ├── action_manager.py
-│   ├── app_launcher.py
-│   ├── audio_detector.py
-│   ├── camera.py
-│   ├── config_manager.py
-│   ├── gesture_recognizer.py
-│   ├── hand_tracker.py
-│   └── hotkeys.py
-├── ui/
-│   ├── __init__.py
-│   ├── dashboard.py
-│   └── keyboard.py
-├── tests/
-│   ├── __init__.py
-│   ├── test_action_manager.py
-│   ├── test_app_launcher.py
-│   ├── test_audio.py
-│   ├── test_camera.py
-│   ├── test_config.py
-│   ├── test_cooldowns.py
-│   ├── test_gestures.py
-│   ├── test_hotkeys.py
-│   ├── test_keyboard.py
-│   └── test_ui_smoke.py
-└── assets/
+### Windows
+- **Camera**: Settings > Privacy & security > Camera > allow desktop apps/camera access.
+- **Microphone** (optional): Settings > Privacy & security > Microphone > allow desktop apps.
+- **Mouse/keyboard control**: PyAutoGUI controls the OS input. If a target app is elevated (Admin), run GestureOS as Admin too.
+
+### macOS
+- **Camera**: System Settings > Privacy & Security > Camera > allow Terminal/Python.
+- **Microphone** (optional): System Settings > Privacy & Security > Microphone.
+- **Accessibility / Input Monitoring** (required for mouse/keyboard control): System Settings > Privacy & Security > Accessibility (and Input Monitoring if prompted) > allow Terminal/Python.
+- If macOS blocks control, GestureOS may still show the camera/UI but clicks/typing/scrolling will fail until permissions are granted.
+
+## Setup and run
+
+### Windows (PowerShell)
+```powershell
+cd path\to\Gesture-OS
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python main.py
 ```
 
-## Setup (Windows 10/11)
+Alternative (existing scripts): double-click `setup.bat`, then `start.bat`.
 
-### Prerequisites
-- Windows 10 or Windows 11
-- Python **3.10 or 3.11** installed and on PATH
-- A working webcam and microphone (microphone optional if using manual activation)
-- Internet connection for the first dependency install
-
-### Install
-1. Open the project folder in File Explorer.
-2. Double-click `setup.bat`.
-
-What `setup.bat` does:
-- Creates `.venv` (virtual environment)
-- Upgrades pip
-- Installs dependencies from `requirements.txt`
-- Shows clear errors if setup fails
-
-> If `mediapipe` fails to install, the most common reason is an unsupported Python version. Use Python 3.10/3.11.
-
-## Run
-
-Double-click `start.bat`.
-
-The app starts in **standby mode**:
-- Microphone listening is started automatically (if available)
-- Camera remains off until activated
-
-## How to Use
-
-### Activate the camera
-- **Primary:** Snap your fingers **3 times within ~2 seconds**
-- **Fallback button:** Click **Start Camera**
-- **Fallback shortcut:** Press `Ctrl + Shift + E` (toggle camera)
-
-All keyboard shortcuts below are **global on Windows** — they work even when another app (like Chrome or a game) is focused.
-
-When activated, you’ll see:
-- A notification in the app status/log
-- The main dashboard camera feed
-- A **small top-right preview window** showing yourself and the currently detected gesture/action (useful to verify it’s working)
-
-### Deactivate / return to standby
-- Click **Stop Camera**, or press `Ctrl + Shift + E` again
-- The webcam is released when deactivated
-
-### Pause/resume gesture control
-- Click **Pause/Resume Controls**, or
-- Press `Ctrl + Shift + P` (immediate pause), or
-- Map any gesture to **Pause/resume gesture controls** in Settings.
-
-### Keyboard shortcuts (global on Windows)
-- `Ctrl + Shift + E` — Toggle camera
-- `Ctrl + Shift + K` — Toggle on-screen keyboard
-- `Ctrl + Shift + M` — Toggle microphone listening
-- `Ctrl + Shift + P` — Force pause gesture controls
-- `Ctrl + Shift + X` — Emergency stop (pauses controls, stops camera and mic)
-- `Ctrl + Shift + Q` — Quit app
-- PyAutoGUI fail-safe is enabled: moving the mouse to the top-left corner triggers a fail-safe (app pauses controls)
-
-## How to Test Each Gesture (Manual)
-
-For best results: good lighting, keep your hand 0.5–1.5m from the camera, hold each gesture steady for ~0.5 seconds.
-
-1. **Thumbs up** -> Thumb pointing straight up above knuckles, 4 fingers curled -> Opens configured app (default Chrome)
-2. **Thumbs down** -> Thumb pointing straight down below knuckles, 4 fingers curled -> Mute/unmute (customizable to open an app too)
-3. **Closed fist** -> All 4 fingers curled, thumb tucked/sideways -> Minimize all windows (Win+D)
-4. **Open palm** -> All 5 fingers open -> Opens on-screen keyboard
-5. **Peace sign** -> Index + middle in V shape -> Opens Spotify (customizable)
-6. **Index finger pointing** -> Cursor follows your index fingertip
-7. **Thumb + index pinch** (keyboard closed) -> Left mouse click (cooldown + release latch prevents spam)
-8. **Two fingers together moving up/down** -> Scroll
-9. **Three fingers (index+middle+ring)** -> Switch apps (Alt+Tab)
-
-### Notes on gesture conflict prevention
-- **Thumbs up vs fist vs open palm:** Thumbs up requires all 4 main fingers folded *and* the thumb tip clearly above the index knuckle line and pointing vertically. A fist with the thumb wrapped across the fingers stays `fist`, and an open palm stays `open_palm`. The thumb curl check uses rotation-invariant projection onto the wrist-to-knuckle axis.
-- Pinch is prioritized over pointing, with hysteresis (`0.34` to engage, `0.45` to release) so holding a pinch never types a letter twice.
-- Two-finger scroll requires fingers close together; peace requires a V shape.
-- Gestures must remain stable for several frames before triggering.
-
-## Configuration (Safe by Design)
-
-Edit `config/gestures.json` or use the dashboard Settings panel. Example:
-
-```json
-{
-  "mappings": {
-    "thumbs_up": "open_app",
-    "thumbs_down": "open_app",
-    "peace": "open_app",
-    "open_palm": "toggle_keyboard"
-  },
-  "action_args": {
-    "thumbs_up": { "app": "chrome" },
-    "thumbs_down": { "app": "opencode" },
-    "peace": { "app": "spotify" }
-  }
-}
+### macOS (Terminal)
+```bash
+cd path/to/Gesture-OS
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python main.py
 ```
 
-Only action types in `SUPPORTED_ACTIONS` are allowed. App targets are validated (shell metacharacters like `& | ; < >` are rejected) and launched via `os.startfile` / `subprocess.Popen` with **no shell**. Unknown/invalid actions are reset to safe defaults, and legacy v1 configs migrate automatically on first load.
+> If `python3.11` is not installed, install Python 3.11 (python.org or Homebrew) and use that interpreter.
+
+## Camera selection
+
+- Default camera index is `0`.
+- Change it in the dashboard **Settings**: `Camera index` (saved to `config/gestures.json`).
+- Or edit `config/gestures.json` -> `settings.camera_index`.
+- Restart camera activation after changing the index.
+
+## Configuration
+
+- `config/gestures.json` stores settings, gesture-to-action mappings, and per-gesture app targets.
+- Only supported action types are accepted (invalid values are normalized to safe defaults).
+- App targets are validated (shell metacharacters rejected) and launched without a shell.
+- `open_app` accepts presets (`chrome`, `edge`, `firefox`, `spotify`, `vscode`, `notepad`, etc.), a local `.exe`/`.lnk`/`.app` path, or an `http(s)` URL.
+
+## Models / assets (no training required)
+
+- No model training is required.
+- Hand tracking uses the MediaPipe Hands solution bundled with the `mediapipe` Python package (downloaded via pip). There is no separate model weight file to manually download.
+- `assets/` is included for runtime/static assets (currently no required binary asset beyond code + config).
+
+## OS-specific limitations
+
+- **Global hotkeys** (`Ctrl+Shift+...`) are implemented with Windows `RegisterHotKey` and are Windows-only. On macOS, use the dashboard buttons.
+- **Mute toggle** uses Windows Core Audio (`pycaw/comtypes`) with a media-key fallback where available.
+- **Minimize/Switch** use Windows shortcuts (`Win+D`, `Alt+Tab`) on Windows and macOS shortcuts (`Cmd+M`, `Cmd+Tab`) on macOS where PyAutoGUI supports them.
+- **Safari preset** is macOS-only.
+- App discovery presets include Windows-specific paths; on macOS prefer a direct `.app` path or URL/preset that resolves on macOS.
 
 ## Troubleshooting
 
-### Camera does not start
-- Close other apps using the webcam (Zoom/Teams/Browser)
-- Check Windows camera privacy settings (allow desktop apps)
-- Try a different camera index by editing `Camera(index=0)` in code if needed
+### Camera does not start / black preview
+- Close other apps using the webcam (Zoom/Teams/Meet/browser).
+- Check OS camera permissions.
+- Try a different `Camera index` in Settings.
+- On Windows, the app tries DirectShow first then falls back automatically.
 
-### MediaPipe install fails
-- Use Python 3.10 or 3.11 on Windows
-- Re-run `setup.bat` after installing a compatible Python
+### `mediapipe` install fails
+- Use Python 3.10 or 3.11 (recommended 3.11 on Windows).
+- Recreate the virtual environment and reinstall:
+  - Windows: delete `.venv`, rerun setup
+  - macOS: `rm -rf .venv` then recreate
 
-### Snap activation doesn’t trigger
-- Use the **Start Camera** button or `Ctrl+Shift+E`
-- Check microphone permissions in Windows
-- Reduce background noise; snaps should be sharp and spaced out
+### Snap activation doesn't trigger
+- Use **Start Camera** or the UI button.
+- Check microphone permission and input device.
+- Reduce background noise; make sharp, spaced snaps.
 
-### Mouse moves too fast/jittery
-- Adjust `cursor_smoothing` in `config/gestures.json` (higher = snappier, lower = smoother)
-- Improve lighting and keep hand within frame
+### Mouse/keyboard control doesn't work
+- Windows: don't run target app as Admin unless GestureOS is also Admin.
+- macOS: grant Accessibility/Input Monitoring permissions.
+- PyAutoGUI fail-safe: moving mouse to a screen corner can trigger fail-safe; GestureOS clamps movement, but avoid forcing the cursor into corners.
 
-### App controls won’t click/move as expected
-- Some apps/windows may block simulated input (admin vs non-admin mismatch)
-- Run the app as the same privilege level as the target app
+### Gestures feel too sensitive / too hard
+- Use the dashboard **Settings** panel and save:
+  - Pinch: `pinch_enter`, `pinch_release`, `pinch_confirm_frames`
+  - Scroll: `scroll_speed`, `scroll_tilt_deadzone`, `scroll_sensitivity`
+  - Stability/cooldowns: `gesture_stability_frames`, `click_cooldown_seconds`, etc.
 
-## Architecture Overview
+## Tests
 
-- `core/camera.py` – webcam start/stop/read (releases camera on stop)
-- `core/hand_tracker.py` – MediaPipe Hands wrapper (up to 2 hands, 21 landmarks each)
-- `core/gesture_recognizer.py` – rule-based gesture classifier + confidence (strict thumbs up/down/fist separation)
-- `core/action_manager.py` – predefined desktop actions + typing + custom app open dispatch
-- `core/app_launcher.py` – safe app resolution (presets, PATH, Windows Registry App Paths, Start Menu `.lnk`, explicit `.exe` paths, http/https URLs) without a shell
-- `core/audio_detector.py` – snap detection (3 snaps in a time window) with noise calibration
-- `core/config_manager.py` – JSON config loading/validation/migration/mapping & app-target updates
-- `core/hotkeys.py` – global Windows hotkeys via Win32 `RegisterHotKey`
-- `ui/dashboard.py` – PySide6 GUI, two-hand worker thread, preview window, shortcut & mapping UI, logs
-- `ui/keyboard.py` – always-on-top non-activating on-screen keyboard with two-hand cursor dots and hit-testing
-- `main.py` – app entry point
+Run from the project folder (with venv activated):
+
+```bash
+python -m pytest -q
+```
+
+Notes:
+- UI tests use offscreen Qt where configured (`QT_QPA_PLATFORM=offscreen`).
+- This repo includes automated tests for config, gestures, cooldowns/keyboard logic, action manager, and UI smoke.
+
+## Manual hardware checklist (requires your machine)
+
+- [ ] Webcam activates on triple snap
+- [ ] Real-hand landmarks track accurately
+- [ ] Index-point cursor movement feels usable
+- [ ] Pinch click clicks target (no double click / no minimize)
+- [ ] Pinch then open palm opens keyboard; typing works in focused app
+- [ ] Both palms together close keyboard
+- [ ] Two-finger tilt scroll works (left=down, right=up)
+- [ ] Mute toggle works on target OS/audio device
+- [ ] macOS Accessibility/Camera/Mic permissions verified (if on macOS)
 
 ## Privacy
 
-- No images, video, or audio are saved to disk
-- Camera frames are processed in memory for real-time control only
-- Microphone audio is processed in memory for snap detection only
-- All processing is local (no network calls required for core functionality)
-
-## Automated Tests
-
-The repo includes tests for:
-- Config loading/validation and mapping safety
-- Gesture classification (simulated landmarks)
-- Snap detection logic (simulated audio)
-- Action manager pause/safety behavior
-
-Run (after setup, from project folder):
-
-```bat
-.venv\Scripts\python.exe -m pytest -q
-```
-
-## Physical Test Checklist (Manual)
-
-These require real hardware and were **not** automatically verified by this coding environment:
-- [ ] Webcam activates on triple snap
-- [ ] Landmarks track your real hand accurately
-- [ ] Cursor movement feels usable
-- [ ] Thumbs up opens your chosen app (and is not confused with fist/open palm)
-- [ ] Thumbs down and peace open your configured apps
-- [ ] Pinch click works without spam when keyboard is closed
-- [ ] Open palm opens the on-screen keyboard and **both hands** can pinch different keys at the same time
-- [ ] Mute toggle works on your Windows audio device
-- [ ] Microphone permissions/snap detection work on your laptop
+- No images, video, or audio are saved to disk.
+- Camera frames and microphone audio are processed in memory only.
+- No network calls are required for core functionality.
 
 ## License
 
